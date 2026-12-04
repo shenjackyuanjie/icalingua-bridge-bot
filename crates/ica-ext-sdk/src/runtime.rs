@@ -18,11 +18,11 @@ use tokio::{
 
 use crate::{
     ConnectionState, DeleteMessage, FrameReader, Hello, HelloAck, HostToPlugin, JoinRequest,
-    MessageUpdated, NewMessage, PROTOCOL_VERSION, PluginToHost, Response, Room, SdkError,
+    LogLevel, MessageUpdated, NewMessage, PROTOCOL_VERSION, PluginToHost, Response, Room, SdkError,
     SendMessage, Shutdown, Subscribe, encode_frame,
 };
 
-const OUTBOX_CAPACITY: usize = 8;
+const OUTBOX_CAPACITY: usize = 64;
 const MAX_EVENTS: usize = 32;
 
 #[derive(Debug, Clone)]
@@ -208,6 +208,31 @@ impl HostClient {
         self.request(|req_id| PluginToHost::RequestReload { req_id, reason })
             .await?;
         Ok(())
+    }
+
+    /// 向宿主发送结构化日志；队列满或通道关闭时静默放弃，不阻塞业务或等待回执。
+    pub fn try_log(&self, level: LogLevel, message: impl Into<String>) -> bool {
+        let message = message.into();
+        if message.is_empty() {
+            return false;
+        }
+        let Ok(frame) = encode_frame(&PluginToHost::Log { level, message }) else {
+            return false;
+        };
+        self.inner.outgoing.try_send(frame).is_ok()
+    }
+
+    pub fn debug(&self, message: impl Into<String>) {
+        let _ = self.try_log(LogLevel::Debug, message);
+    }
+    pub fn info(&self, message: impl Into<String>) {
+        let _ = self.try_log(LogLevel::Info, message);
+    }
+    pub fn warn(&self, message: impl Into<String>) {
+        let _ = self.try_log(LogLevel::Warn, message);
+    }
+    pub fn error(&self, message: impl Into<String>) {
+        let _ = self.try_log(LogLevel::Error, message);
     }
 
     async fn request(&self, build: impl FnOnce(u64) -> PluginToHost) -> Result<Response, SdkError> {

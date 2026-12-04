@@ -300,6 +300,10 @@ struct Extended;
 
 #[async_trait::async_trait]
 impl PluginHandler for Extended {
+    async fn on_ready(&self, host: HostClient, _ack: HelloAck) {
+        host.info("ready log");
+    }
+
     async fn on_join_request(&self, host: HostClient, request: JoinRequest) {
         assert_eq!(request.request_type, "group");
         assert_eq!(request.group_id, Some(42));
@@ -345,6 +349,10 @@ async fn extended_events_and_actions_preserve_v1_compatibility() {
 
     let mut io = Harness::start(Extended);
     io.handshake().await;
+    let log_frame = io.recv().await;
+    assert_eq!(log_frame["type"], "log");
+    assert_eq!(log_frame["level"], "info");
+    assert_eq!(log_frame["message"], "ready log");
 
     io.send(json!({
         "type": "join_request",

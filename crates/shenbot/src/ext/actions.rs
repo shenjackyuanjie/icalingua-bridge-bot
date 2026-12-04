@@ -152,7 +152,9 @@ impl ActionContext {
                     }
                 }
             }
-            PluginToHost::Hello(_) => unreachable!("运行期间的 hello 由监管器拒绝"),
+            PluginToHost::Hello(_) | PluginToHost::Log { .. } => {
+                unreachable!("hello 与单向日志由监管器直接处理")
+            }
         }
     }
 

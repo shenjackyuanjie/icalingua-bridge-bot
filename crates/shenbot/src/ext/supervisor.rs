@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use ica_ext_sdk::PluginToHost;
+use ica_ext_sdk::{LogLevel, PluginToHost};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
@@ -55,7 +55,7 @@ pub(super) fn run(monitor: Monitor) -> BoxFuture<'static, ()> {
             services,
             write_timeout,
         };
-        let description = observe(stdout, child, context, force).await;
+        let description = observe(generation, stdout, child, context, force).await;
         tracing::debug!(plugin_id = %id, generation, %description, "外部插件进程已退出");
         // 先放行正在等待此进程的退场操作；退出通知需要获取同一个管理锁。
         let _ = finished.send(true);
@@ -66,6 +66,7 @@ pub(super) fn run(monitor: Monitor) -> BoxFuture<'static, ()> {
 }
 
 async fn observe(
+    generation: u64,
     mut stdout: PluginStdout,
     mut child: PluginChild,
     context: ActionContext,
@@ -86,6 +87,9 @@ async fn observe(
             Some(()) = pending.next(), if !pending.is_empty() => {},
             event = stdout.recv(), if pending.len() < MAX_PENDING_ACTIONS => match event {
                 Ok(Some(PluginToHost::Hello(_))) => break "外部插件在握手后重复发送 hello".into(),
+                Ok(Some(PluginToHost::Log { level, message })) => {
+                    log_plugin_message(&context.plugin_id, generation, level, &message);
+                }
                 Ok(Some(action)) => pending.push(context.execute(action)),
                 Ok(None) => {
                     if let Some((description, _)) = exit.take() { return description; }
@@ -100,4 +104,15 @@ async fn observe(
         tracing::warn!(plugin_id = %context.plugin_id, %error, "终止外部插件时出错");
     }
     failure
+}
+
+fn log_plugin_message(id: &str, generation: u64, level: LogLevel, message: &str) {
+    let trimmed = message.trim_end_matches(['\r', '\n']);
+    let clean = super::process::sanitize_stderr_line(trimmed);
+    match level {
+        LogLevel::Debug => tracing::debug!(generation, "[{id}] {clean}"),
+        LogLevel::Info => tracing::info!(generation, "[{id}] {clean}"),
+        LogLevel::Warn => tracing::warn!(generation, "[{id}] {clean}"),
+        LogLevel::Error => tracing::error!(generation, "[{id}] {clean}"),
+    }
 }
