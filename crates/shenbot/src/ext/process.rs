@@ -299,8 +299,13 @@ async fn log_stderr(stderr: impl AsyncRead + Unpin, id: String, generation: u64)
             prefix.strip_suffix(b"\r").unwrap_or(prefix)
         };
         let message = String::from_utf8_lossy(prefix);
-        // 前缀即插件 tag，放在消息开头；保留代次便于区分热切后的旧代尾部。
-        tracing::info!(generation, truncated, "[{id}] {}", message.escape_debug());
+        let clean = sanitize_stderr_line(&message);
+        // 前缀即插件 tag，放在消息开头；保留代次便于区分热切后的旧代尾部，仅实际截断时附带标志。
+        if truncated {
+            tracing::info!(generation, truncated = true, "[{id}] {clean}");
+        } else {
+            tracing::info!(generation, "[{id}] {clean}");
+        }
     };
     loop {
         let buf = match reader.fill_buf().await {
@@ -327,4 +332,33 @@ async fn log_stderr(stderr: impl AsyncRead + Unpin, id: String, generation: u64)
     if !prefix.is_empty() || truncated {
         log(&prefix, truncated);
     }
+}
+
+/// 剥离终端 ANSI 转义序列并转义残余控制字符，同时保留普通引号和中文可读性。
+pub(super) fn sanitize_stderr_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push_str(r"\x1b");
+            continue;
+        }
+        if ch.is_control() {
+            for escaped in ch.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }

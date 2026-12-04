@@ -39,6 +39,14 @@ fn working_directory_drops_the_verbatim_prefix() {
     assert_eq!(plain_directory(PathBuf::from(r"D:\repo")), PathBuf::from(r"D:\repo"));
 }
 
+#[test]
+fn stderr_sanitizer_strips_ansi_and_keeps_quotes_readable() {
+    use super::sanitize_stderr_line;
+
+    let raw = "\x1b[32mINFO\x1b[0m job=\"674f7028\" msg='ok'\x07";
+    assert_eq!(sanitize_stderr_line(raw), "INFO job=\"674f7028\" msg='ok'\\u{7}");
+}
+
 #[cfg(windows)]
 mod windows {
     use std::{
