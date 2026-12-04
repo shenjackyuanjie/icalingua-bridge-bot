@@ -226,10 +226,18 @@ pub async fn set_messages(payload: Payload, client: Client, host: Arc<BotHost>) 
 }
 
 /// 直接撤回和真实 QQ renew 撤回共享有界去重及缓存标记。
-pub async fn delete_message(payload: Payload, client: Client, host: Arc<BotHost>) {
+pub async fn delete_message(payload: Payload, client: Client, state: (Arc<BotHost>, u64)) {
+    let (host, generation) = state;
     if let Some(value) = first_arg(&payload) {
-        match host.context.update_ica(|status| event_state::delete_message(status, value)) {
-            Ok(Some(message_id)) => host.dispatch_ica_delete(message_id, &client).await,
+        let Some(result) = host.ica_connection().with_open_generation(generation, || {
+            host.context.update_ica(|status| event_state::delete_message(status, value))
+        }) else {
+            return;
+        };
+        match result {
+            Ok(Some(message_id)) => {
+                host.dispatch_ica_delete(generation, None, message_id, &client).await;
+            }
             Ok(None) => (),
             Err(error) => warn_invalid(&host, "deleteMessage", Some(&error)),
         }
@@ -318,14 +326,27 @@ pub async fn failed_message(payload: Payload, client: Client, host: Arc<BotHost>
 }
 
 /// 消息补丁更新已加载缓存；QQ 撤回首次映射旧删除 hook，且不重放新消息。
-pub async fn renew_message(payload: Payload, client: Client, host: Arc<BotHost>) {
+pub async fn renew_message(payload: Payload, client: Client, state: (Arc<BotHost>, u64)) {
+    let (host, generation) = state;
     if let Some(value) = first_arg(&payload) {
-        match host.context.update_ica(|status| event_state::renew_message(status, value)) {
+        let Some(result) = host.ica_connection().with_open_generation(generation, || {
+            host.context.update_ica(|status| event_state::renew_message(status, value))
+        }) else {
+            return;
+        };
+        match result {
             Ok(update) => {
                 if update.first_deletion {
-                    host.dispatch_ica_delete(update.message_id.clone(), &client).await;
+                    host.dispatch_ica_delete(
+                        generation,
+                        Some(update.room_id),
+                        update.message_id.clone(),
+                        &client,
+                    )
+                    .await;
                 }
                 host.dispatch_ica_update(
+                    generation,
                     &client,
                     update.room_id,
                     &update.message_id,
@@ -341,12 +362,19 @@ pub async fn renew_message(payload: Payload, client: Client, host: Arc<BotHost>)
 }
 
 /// URL 事件没有 roomId；从已加载缓存关联真实房间，同时保留原 wire 事件。
-pub async fn renew_message_url(payload: Payload, client: Client, host: Arc<BotHost>) {
+pub async fn renew_message_url(payload: Payload, client: Client, state: (Arc<BotHost>, u64)) {
+    let (host, generation) = state;
     if let Some(value) = first_arg(&payload) {
-        match host.context.update_ica(|status| event_state::renew_message_url(status, value)) {
+        let Some(result) = host.ica_connection().with_open_generation(generation, || {
+            host.context.update_ica(|status| event_state::renew_message_url(status, value))
+        }) else {
+            return;
+        };
+        match result {
             Ok(updates) => {
                 for (room_id, message_id, patch) in updates {
-                    host.dispatch_ica_update(&client, room_id, &message_id, &patch).await;
+                    host.dispatch_ica_update(generation, &client, room_id, &message_id, &patch)
+                        .await;
                 }
                 bridge_event(&payload, &client, &host, "renewMessageURL").await;
             }
@@ -406,14 +434,18 @@ pub async fn bridge_login(_payload: Payload, _client: Client, host: Arc<BotHost>
 /// 处理好友申请、加群申请和群邀请，沿用同一个 Python hook。
 ///
 /// add: 2.0.1
-pub async fn join_request(payload: Payload, client: Client, host: Arc<BotHost>) {
+pub async fn join_request(payload: Payload, client: Client, state: (Arc<BotHost>, u64)) {
+    let (host, generation) = state;
+    if host.ica_connection().with_open_generation(generation, || ()).is_none() {
+        return;
+    }
     if let Payload::Text(values) = payload
         && let Some(value) = values.first()
     {
         match serde_json::from_value::<JoinRequestRoom>(value.clone()) {
             Ok(join_room) => {
                 event!(Level::INFO, request_type = %join_room.request_type, sub_type = %join_room.sub_type, "收到好友或群申请");
-                host.dispatch_ica_join_request(join_room, &client).await;
+                host.dispatch_ica_join_request(generation, join_room, &client).await;
             }
             Err(error) => warn_invalid(&host, "sendAddRequest", Some(&error)),
         }

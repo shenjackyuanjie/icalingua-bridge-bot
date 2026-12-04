@@ -295,3 +295,136 @@ async fn overload_drops_events_without_blocking_responses_or_shutdown() {
     }
     io.finish().await;
 }
+
+struct Extended;
+
+#[async_trait::async_trait]
+impl PluginHandler for Extended {
+    async fn on_join_request(&self, host: HostClient, request: JoinRequest) {
+        assert_eq!(request.request_type, "group");
+        assert_eq!(request.group_id, Some(42));
+        host.set_group_ban(-1, request.user_id, 60).await.unwrap();
+    }
+
+    async fn on_delete_message(&self, host: HostClient, delete: DeleteMessage) {
+        assert_eq!(delete.room_id, None);
+        host.delete_message(-1, delete.msg_id).await.unwrap();
+    }
+
+    async fn on_message_updated(&self, host: HostClient, update: MessageUpdated) {
+        assert_eq!(update.msg_id, "m2");
+        assert_eq!(update.patch["content"], "edited");
+        host.send_room_sign_in(update.room_id).await.unwrap();
+        host.send_poke(update.room_id, 42).await.unwrap();
+        let fetched = host.fetch_messages(update.room_id, None).await.unwrap();
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].msg_id, "h1");
+        let searched = host.search_messages(update.room_id, "hello").await.unwrap();
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].msg_id, "s1");
+        let err = host
+            .fetch_messages(update.room_id, Some(json!({})))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SdkError::InvalidResponse("fetch_messages")));
+    }
+}
+
+#[tokio::test]
+async fn extended_events_and_actions_preserve_v1_compatibility() {
+    let old_subscribe: Subscribe = serde_json::from_value(json!({"all_messages": true})).unwrap();
+    assert!(!old_subscribe.join_requests);
+    assert!(!old_subscribe.delete_messages);
+    assert!(!old_subscribe.message_updates);
+    let old_room: Room =
+        serde_json::from_value(json!({"room_id": -1, "room_name": "旧群"})).unwrap();
+    assert_eq!(
+        (old_room.utime, old_room.unread_count, old_room.priority),
+        (0, 0, 0)
+    );
+
+    let mut io = Harness::start(Extended);
+    io.handshake().await;
+
+    io.send(json!({
+        "type": "join_request",
+        "comment": "hi",
+        "group_id": 42,
+        "group_name": "测试群",
+        "user_id": 100,
+        "nickname": "申请人",
+        "request_type": "group",
+        "post_type": "request",
+        "sub_type": "add",
+        "time": 123,
+        "tips": "",
+        "flag": "flag-1"
+    }))
+    .await;
+    let ban = io.recv().await;
+    assert_eq!(ban["type"], "set_group_ban");
+    assert_eq!(ban["room_id"], -1);
+    assert_eq!(ban["user_id"], 100);
+    assert_eq!(ban["duration"], 60);
+    io.reply(&ban, Value::Null).await;
+
+    io.send(json!({"type": "delete_message", "msg_id": "m1"}))
+        .await;
+    let del = io.recv().await;
+    assert_eq!(del["type"], "delete_message");
+    assert_eq!(del["room_id"], -1);
+    assert_eq!(del["msg_id"], "m1");
+    io.reply(&del, Value::Null).await;
+
+    io.send(json!({
+        "type": "message_updated",
+        "room_id": -1,
+        "msg_id": "m2",
+        "patch": {"content": "edited"}
+    }))
+    .await;
+    let sign = io.recv().await;
+    assert_eq!(sign["type"], "send_room_sign_in");
+    assert_eq!(sign["room_id"], -1);
+    io.reply(&sign, Value::Null).await;
+
+    let poke = io.recv().await;
+    assert_eq!(poke["type"], "send_poke");
+    assert_eq!(poke["room_id"], -1);
+    assert_eq!(poke["user_id"], 42);
+    io.reply(&poke, Value::Null).await;
+
+    let fetch = io.recv().await;
+    assert_eq!(fetch["type"], "fetch_messages");
+    assert_eq!(fetch["room_id"], -1);
+    io.reply(
+        &fetch,
+        json!({"messages": [{
+            "room_id": -1, "msg_id": "h1", "sender_id": 1, "sender_name": "u",
+            "role": "member", "content": "hist", "time_ms": 1, "is_from_self": false,
+            "is_admin": false, "is_reply": false, "files": []
+        }]}),
+    )
+    .await;
+
+    let search = io.recv().await;
+    assert_eq!(search["type"], "search_messages");
+    assert_eq!(search["room_id"], -1);
+    assert_eq!(search["keyword"], "hello");
+    io.reply(
+        &search,
+        json!({"messages": [{
+            "room_id": -1, "msg_id": "s1", "sender_id": 1, "sender_name": "u",
+            "role": "member", "content": "hello", "time_ms": 2, "is_from_self": false,
+            "is_admin": false, "is_reply": false, "files": []
+        }]}),
+    )
+    .await;
+
+    let bad_fetch = io.recv().await;
+    io.reply(&bad_fetch, json!({"wrong": []})).await;
+
+    io.send(json!({"type": "shutdown", "reason": "host_exit", "grace_ms": 1000}))
+        .await;
+    io.finish().await;
+}

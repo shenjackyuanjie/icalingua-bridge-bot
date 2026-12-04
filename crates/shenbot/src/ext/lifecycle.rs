@@ -553,6 +553,9 @@ fn subscribed(subscribe: &Subscribe, event: &HostToPlugin, system_message: bool)
         }
         HostToPlugin::ConnectionState(_) => subscribe.connection_events,
         HostToPlugin::RoomsUpdated { .. } => subscribe.rooms_events,
+        HostToPlugin::JoinRequest(_) => subscribe.join_requests,
+        HostToPlugin::DeleteMessage(_) => subscribe.delete_messages,
+        HostToPlugin::MessageUpdated(_) => subscribe.message_updates,
         _ => false,
     }
 }
@@ -584,5 +587,53 @@ mod tests {
             slow.register_failure(start + Duration::from_secs(85)),
             Some(Duration::from_secs(1))
         );
+    }
+
+    #[test]
+    fn subscribed_filters_extended_events_by_flag() {
+        use ica_ext_sdk::{DeleteMessage, JoinRequest, MessageUpdated};
+        use serde_json::json;
+
+        let join = HostToPlugin::JoinRequest(JoinRequest {
+            comment: String::new(),
+            group_id: Some(42),
+            group_name: "群".into(),
+            user_id: 100,
+            nickname: "用户".into(),
+            request_type: "group".into(),
+            post_type: "request".into(),
+            sub_type: "add".into(),
+            time: 1,
+            tips: String::new(),
+            flag: "f".into(),
+            source: String::new(),
+            self_id: None,
+            age: None,
+            sex: None,
+        });
+        let delete = HostToPlugin::DeleteMessage(DeleteMessage {
+            room_id: Some(-42),
+            msg_id: "m1".into(),
+        });
+        let update = HostToPlugin::MessageUpdated(MessageUpdated {
+            room_id: -42,
+            msg_id: "m1".into(),
+            patch: json!({"content": "edited"}),
+        });
+
+        let default_sub = Subscribe::default();
+        assert!(!subscribed(&default_sub, &join, false));
+        assert!(!subscribed(&default_sub, &delete, false));
+        assert!(!subscribed(&default_sub, &update, false));
+
+        let enabled = Subscribe {
+            join_requests: true,
+            delete_messages: true,
+            message_updates: true,
+            ..Subscribe::default()
+        };
+        assert!(subscribed(&enabled, &join, false));
+        assert!(subscribed(&enabled, &delete, false));
+        assert!(subscribed(&enabled, &update, false));
     }
 }

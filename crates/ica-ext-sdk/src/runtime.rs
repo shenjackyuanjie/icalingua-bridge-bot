@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use serde_json::Value;
 use tokio::{
     io::{AsyncBufRead, AsyncRead, BufReader, ReadBuf},
     sync::{mpsc, oneshot},
@@ -16,8 +17,9 @@ use tokio::{
 };
 
 use crate::{
-    ConnectionState, FrameReader, Hello, HelloAck, HostToPlugin, NewMessage, PROTOCOL_VERSION,
-    PluginToHost, Response, Room, SdkError, SendMessage, Shutdown, Subscribe, encode_frame,
+    ConnectionState, DeleteMessage, FrameReader, Hello, HelloAck, HostToPlugin, JoinRequest,
+    MessageUpdated, NewMessage, PROTOCOL_VERSION, PluginToHost, Response, Room, SdkError,
+    SendMessage, Shutdown, Subscribe, encode_frame,
 };
 
 const OUTBOX_CAPACITY: usize = 8;
@@ -40,6 +42,9 @@ pub trait PluginHandler: Send + Sync + 'static {
     async fn on_message(&self, _host: HostClient, _message: NewMessage) {}
     async fn on_connection_state(&self, _host: HostClient, _state: ConnectionState) {}
     async fn on_rooms_updated(&self, _host: HostClient, _rooms: Vec<Room>) {}
+    async fn on_join_request(&self, _host: HostClient, _request: JoinRequest) {}
+    async fn on_delete_message(&self, _host: HostClient, _delete: DeleteMessage) {}
+    async fn on_message_updated(&self, _host: HostClient, _update: MessageUpdated) {}
     async fn on_shutdown(&self, _host: HostClient, _shutdown: Shutdown) {}
 }
 
@@ -101,6 +106,101 @@ impl HostClient {
             .and_then(|url| url.as_str())
             .map(str::to_owned)
             .ok_or(SdkError::InvalidResponse("get_nt_pic_url"))
+    }
+
+    pub async fn set_group_ban(
+        &self,
+        room_id: i64,
+        user_id: i64,
+        duration: u64,
+    ) -> Result<(), SdkError> {
+        self.request(|req_id| PluginToHost::SetGroupBan {
+            req_id,
+            room_id,
+            user_id,
+            duration,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn send_room_sign_in(&self, room_id: i64) -> Result<(), SdkError> {
+        self.request(|req_id| PluginToHost::SendRoomSignIn { req_id, room_id })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_message(
+        &self,
+        room_id: i64,
+        msg_id: impl Into<String>,
+    ) -> Result<(), SdkError> {
+        let msg_id = msg_id.into();
+        self.request(|req_id| PluginToHost::DeleteMessage {
+            req_id,
+            room_id,
+            msg_id,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn send_poke(&self, room_id: i64, user_id: i64) -> Result<(), SdkError> {
+        self.request(|req_id| PluginToHost::SendPoke {
+            req_id,
+            room_id,
+            user_id,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn fetch_messages(
+        &self,
+        room_id: i64,
+        options: Option<Value>,
+    ) -> Result<Vec<NewMessage>, SdkError> {
+        let response = self
+            .request(|req_id| PluginToHost::FetchMessages {
+                req_id,
+                room_id,
+                options,
+            })
+            .await?;
+        parse_messages_response(response, "fetch_messages")
+    }
+
+    pub async fn search_messages(
+        &self,
+        room_id: i64,
+        keyword: impl Into<String>,
+    ) -> Result<Vec<NewMessage>, SdkError> {
+        self.search_messages_with(room_id, keyword, 0, None, None, None)
+            .await
+    }
+
+    pub async fn search_messages_with(
+        &self,
+        room_id: i64,
+        keyword: impl Into<String>,
+        offset: usize,
+        sender_id: Option<i64>,
+        start_time: Option<i64>,
+        end_time: Option<i64>,
+    ) -> Result<Vec<NewMessage>, SdkError> {
+        let keyword = keyword.into();
+        let response = self
+            .request(|req_id| PluginToHost::SearchMessages {
+                req_id,
+                room_id,
+                keyword,
+                offset,
+                sender_id,
+                start_time,
+                end_time,
+            })
+            .await?;
+        parse_messages_response(response, "search_messages")
     }
 
     /// 成功表示宿主已受理热切，不代表新代插件已经就绪。
@@ -171,6 +271,19 @@ impl HostClient {
         pending.closed = true;
         pending.requests.clear();
     }
+}
+
+fn parse_messages_response(
+    response: Response,
+    action: &'static str,
+) -> Result<Vec<NewMessage>, SdkError> {
+    let value = response
+        .result
+        .as_ref()
+        .and_then(|result| result.get("messages"))
+        .filter(|value| value.is_array())
+        .ok_or(SdkError::InvalidResponse(action))?;
+    Ok(serde_json::from_value(value.clone())?)
 }
 
 /// 运行插件。使用独立标准线程处理阻塞 stdio，退出时不等待宿主先关闭 stdin，
@@ -281,6 +394,9 @@ enum Event {
     Message(Box<NewMessage>),
     Connection(ConnectionState),
     Rooms(Vec<Room>),
+    JoinRequest(Box<JoinRequest>),
+    DeleteMessage(DeleteMessage),
+    MessageUpdated(MessageUpdated),
 }
 
 fn spawn_event(
@@ -295,6 +411,9 @@ fn spawn_event(
             Event::Message(message) => handler.on_message(host, *message).await,
             Event::Connection(state) => handler.on_connection_state(host, state).await,
             Event::Rooms(rooms) => handler.on_rooms_updated(host, rooms).await,
+            Event::JoinRequest(request) => handler.on_join_request(host, *request).await,
+            Event::DeleteMessage(delete) => handler.on_delete_message(host, delete).await,
+            Event::MessageUpdated(update) => handler.on_message_updated(host, update).await,
         }
         CallbackResult::Event
     });
@@ -350,6 +469,11 @@ async fn drive(
                     Some(HostToPlugin::NewMessage(message)) => Event::Message(Box::new(message)),
                     Some(HostToPlugin::ConnectionState(state)) => Event::Connection(state),
                     Some(HostToPlugin::RoomsUpdated { rooms }) => Event::Rooms(rooms),
+                    Some(HostToPlugin::JoinRequest(request)) => {
+                        Event::JoinRequest(Box::new(request))
+                    }
+                    Some(HostToPlugin::DeleteMessage(delete)) => Event::DeleteMessage(delete),
+                    Some(HostToPlugin::MessageUpdated(update)) => Event::MessageUpdated(update),
                     Some(HostToPlugin::Response(response)) => {
                         host.respond(response);
                         continue;

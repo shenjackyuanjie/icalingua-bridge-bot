@@ -234,7 +234,21 @@ impl BotHost {
         }
     }
 
-    pub(crate) async fn dispatch_ica_delete(&self, id: MessageId, client: &Client) {
+    pub(crate) async fn dispatch_ica_delete(
+        &self,
+        generation: u64,
+        room_id: Option<RoomId>,
+        id: MessageId,
+        client: &Client,
+    ) {
+        if self.ica_connection().with_open_generation(generation, || ()).is_none() {
+            return;
+        }
+        if self.is_accepting()
+            && let Some(ext) = &self.ext
+        {
+            ext.dispatch_delete(generation, room_id, &id);
+        }
         if let Some(py) = self.accepting_python() {
             py::call::ica_delete_message_py(py, id, client).await;
         }
@@ -242,17 +256,39 @@ impl BotHost {
 
     pub(crate) async fn dispatch_ica_update(
         &self,
+        generation: u64,
         client: &Client,
         room: RoomId,
         id: &str,
         patch: &Value,
     ) {
+        if self.ica_connection().with_open_generation(generation, || ()).is_none() {
+            return;
+        }
+        if self.is_accepting()
+            && let Some(ext) = &self.ext
+        {
+            ext.dispatch_message_updated(generation, room, id, patch);
+        }
         if let Some(py) = self.accepting_python() {
             py::call::ica_message_updated_py(py, client, room, id, patch).await;
         }
     }
 
-    pub(crate) async fn dispatch_ica_join_request(&self, event: JoinRequestRoom, client: &Client) {
+    pub(crate) async fn dispatch_ica_join_request(
+        &self,
+        generation: u64,
+        event: JoinRequestRoom,
+        client: &Client,
+    ) {
+        if self.ica_connection().with_open_generation(generation, || ()).is_none() {
+            return;
+        }
+        if self.is_accepting()
+            && let Some(ext) = &self.ext
+        {
+            ext.dispatch_join_request(generation, &event);
+        }
         if let Some(py) = self.accepting_python() {
             py::call::ica_join_request_py(py, event, client).await;
         }

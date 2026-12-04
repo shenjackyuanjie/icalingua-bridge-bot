@@ -7,6 +7,10 @@
 mod tests;
 
 use super::{ack, ack_payload_values};
+use crate::data_struct::ica::{
+    RoomId,
+    messages::{Message, NewMessage},
+};
 use rust_socketio::{Payload, asynchronous::Client};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -386,4 +390,27 @@ pub async fn get_forward_messages(
     let args = vec![json!(res_id), json!(file_name.unwrap_or("MultiMsg"))];
     let value = request_event(client, "getForwardMsg", args, timeout).await?;
     forward_result(value)
+}
+
+pub fn decode_query_messages(
+    values: Vec<Value>,
+    fallback_room: RoomId,
+    require_source: bool,
+) -> Result<Vec<NewMessage>, String> {
+    values
+        .into_iter()
+        .map(|value| {
+            let message = Message::new_from_json(&value)
+                .map_err(|_| "Bridge 查询返回了无效 Message，未写入缓存".to_string())?;
+            let room = message.room_id.unwrap_or(fallback_room);
+            // 跨房间查询必须有来源；转发资源的独立 room=0 由调用者明确不写缓存。
+            if require_source && room == 0 {
+                return Err("跨房间查询缺少有效 roomId，未写入缓存".into());
+            }
+            if fallback_room != 0 && room != fallback_room {
+                return Err("房间查询返回了不同 roomId，未写入缓存".into());
+            }
+            Ok(NewMessage::new(room, message))
+        })
+        .collect()
 }

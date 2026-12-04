@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ica_ext_sdk::{
-    HelloAck, HostClient, Image, NewMessage, PluginHandler, PluginManifest, SendMessage, Shutdown,
-    Subscribe, async_trait, run,
+    DeleteMessage, HelloAck, HostClient, Image, JoinRequest, MessageUpdated, NewMessage,
+    PluginHandler, PluginManifest, SendMessage, Shutdown, Subscribe, async_trait, run,
 };
 
 pub const PLUGIN_ID: &str = "ext_fixture";
@@ -30,6 +30,9 @@ pub async fn run_plugin(mode: String, directory: PathBuf) {
         version: "test".into(),
         subscribe: Subscribe {
             commands: vec!["/fixture ".into()],
+            join_requests: mode == "extended",
+            delete_messages: mode == "extended",
+            message_updates: mode == "extended",
             ..Default::default()
         },
     };
@@ -105,8 +108,29 @@ impl PluginHandler for Fixture {
                 emit(&host, "old-work").await;
                 emit(&host, "old-work-acked").await;
             }
+            "/fixture extended" => {
+                host.set_group_ban(ROOM_ID, 200, 30).await.expect("禁言动作回执");
+                host.send_room_sign_in(ROOM_ID).await.expect("签到动作回执");
+                host.delete_message(ROOM_ID, "target-msg").await.expect("撤回动作回执");
+                host.send_poke(ROOM_ID, 200).await.expect("戳一戳动作回执");
+                let fetched = host.fetch_messages(ROOM_ID, None).await.expect("拉取历史消息回执");
+                let searched = host.search_messages(ROOM_ID, "kw").await.expect("搜索消息回执");
+                emit(&host, &format!("extended:{}:{}", fetched.len(), searched.len())).await;
+            }
             _ => emit(&host, "unexpected-routing").await,
         }
+    }
+
+    async fn on_join_request(&self, host: HostClient, request: JoinRequest) {
+        emit(&host, &format!("join:{}", request.flag)).await;
+    }
+
+    async fn on_delete_message(&self, host: HostClient, delete: DeleteMessage) {
+        emit(&host, &format!("delete:{}", delete.msg_id)).await;
+    }
+
+    async fn on_message_updated(&self, host: HostClient, update: MessageUpdated) {
+        emit(&host, &format!("update:{}", update.msg_id)).await;
     }
 
     async fn on_shutdown(&self, host: HostClient, _shutdown: Shutdown) {

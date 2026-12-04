@@ -11,6 +11,6 @@ ica-bot 原生外部进程插件 SDK。运行 `cargo build -p ica-ext-sdk --exam
 
 ## 宿主接口
 
-- 双方使用[线协议类型](src/protocol.rs)；消息由顶层 `type` 区分。正文限制为 16 MiB，不含 LF 或 CRLF；使用 `FrameReader` 和 `encode_frame` 共用边界检查。
+- 双方使用[线协议类型](src/protocol.rs)；消息由顶层 `type` 区分。正文限制为 16 MiB，不含 LF 或 CRLF；使用 `FrameReader` 和 `encode_frame` 共用边界检查。`Subscribe` 和 `Room` 新增字段均带 `#[serde(default)]`，`PluginHandler` 新增事件回调（`on_join_request`、`on_delete_message`、`on_message_updated`）均带默认空实现，兼容既有 v1 插件。
 - `send_message.reply_to` 是当前房间里的目标消息 ID。图片传本机路径优先；收到引用图片时可以用附件 `fid` 调用 `get_nt_pic_url`。
-- 成功的 `get_nt_pic_url` 回执在 `result` 中返回 `{"url":"…"}`。`request_reload` 的成功回执只表示受理；宿主应先把回执交给旧代，再启动热切，不能等旧代退出后才回执。
+- 成功的 `get_nt_pic_url` 回执在 `result` 中返回 `{"url":"…"}`；`fetch_messages` 和 `search_messages` 的成功回执在 `result` 中返回 `{"messages":[…]}`（`HostClient` 解析为 `Vec<NewMessage>`，且宿主不会将其重放为 `new_message` 事件）。`set_group_ban`、`send_room_sign_in`、`delete_message` 与 `send_poke` 成功回执仅表示 Bridge 受理。`request_reload` 的成功回执只表示受理；宿主应先把回执交给旧代，再启动热切，不能等旧代退出后才回执。

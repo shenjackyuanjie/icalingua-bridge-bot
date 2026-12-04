@@ -5,10 +5,8 @@ use std::time::Duration;
 use pyo3::{Bound, PyAny, PyResult, exceptions::PyValueError};
 use serde_json::{Value, json};
 
-use crate::data_struct::ica::{
-    RoomId,
-    messages::{Message, NewMessage},
-};
+use crate::data_struct::ica::{RoomId, messages::Message};
+pub use crate::ica::client::bridge::decode_query_messages;
 use crate::py::json::py_to_json;
 
 #[cfg(test)]
@@ -28,29 +26,6 @@ pub fn json_args(args: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Value>> {
         .as_array()
         .cloned()
         .ok_or_else(|| PyValueError::new_err("args/at 必须是 JSON 参数数组"))
-}
-
-pub fn decode_query_messages(
-    values: Vec<Value>,
-    fallback_room: RoomId,
-    require_source: bool,
-) -> Result<Vec<NewMessage>, String> {
-    values
-        .into_iter()
-        .map(|value| {
-            let message = Message::new_from_json(&value)
-                .map_err(|_| "Bridge 查询返回了无效 Message，未写入缓存".to_string())?;
-            let room = message.room_id.unwrap_or(fallback_room);
-            // 跨房间查询必须有来源；转发资源的独立 room=0 由调用者明确不写缓存。
-            if require_source && room == 0 {
-                return Err("跨房间查询缺少有效 roomId，未写入缓存".into());
-            }
-            if fallback_room != 0 && room != fallback_room {
-                return Err("房间查询返回了不同 roomId，未写入缓存".into());
-            }
-            Ok(NewMessage::new(room, message))
-        })
-        .collect()
 }
 
 pub fn validate_mentions(value: &Value) -> PyResult<()> {

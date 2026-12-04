@@ -216,13 +216,34 @@ fn build_client(
                 (host.clone(), connection_generation)
             ),
         )
-        .on("deleteMessage", crate::async_callback_with_state!(events::delete_message, host))
-        .on("renewMessage", crate::async_callback_with_state!(events::renew_message, host))
+        .on(
+            "deleteMessage",
+            crate::async_callback_with_state!(
+                events::delete_message,
+                (host.clone(), connection_generation)
+            ),
+        )
+        .on(
+            "renewMessage",
+            crate::async_callback_with_state!(
+                events::renew_message,
+                (host.clone(), connection_generation)
+            ),
+        )
         .on(
             "renewMessageURL",
-            crate::async_callback_with_state!(events::renew_message_url, host),
+            crate::async_callback_with_state!(
+                events::renew_message_url,
+                (host.clone(), connection_generation)
+            ),
         )
-        .on("sendAddRequest", crate::async_callback_with_state!(events::join_request, host))
+        .on(
+            "sendAddRequest",
+            crate::async_callback_with_state!(
+                events::join_request,
+                (host.clone(), connection_generation)
+            ),
+        )
         .on(
             "dbUpgradeProgress",
             crate::async_callback_with_state!(events::database_upgrade_progress, host),

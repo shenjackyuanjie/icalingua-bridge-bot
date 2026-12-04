@@ -7,7 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ica_ext_sdk::{ConnectionState, HelloAck, HostToPlugin, NewMessage, SendMessage, async_trait};
+use ica_ext_sdk::{
+    ConnectionState, DeleteMessage, HelloAck, HostToPlugin, JoinRequest, MessageUpdated,
+    NewMessage, Room, SendMessage, async_trait,
+};
+use serde_json::{Value, json};
 use shenbot::config::{ExtConfig, ExtPluginConfig, ReloadMode};
 use shenbot::ext::{ExtHostServices, ExtPluginHost, ExtPluginState};
 use tokio::sync::mpsc;
@@ -39,6 +43,7 @@ fn main() {
         "serial_rollback_from_shadow",
         "overlap_routes_new_events_and_drains_old_actions",
         "crash_backoff_and_circuit_breaker",
+        "extended_events_and_actions",
         #[cfg(windows)]
         "shutdown_kills_process_tree",
     ];
@@ -62,6 +67,7 @@ fn main() {
                     "crash_backoff_and_circuit_breaker" => {
                         crash_backoff_and_circuit_breaker().await
                     }
+                    "extended_events_and_actions" => extended_events_and_actions().await,
                     #[cfg(windows)]
                     "shutdown_kills_process_tree" => shutdown_kills_process_tree().await,
                     _ => unreachable!(),
@@ -77,6 +83,12 @@ fn main() {
 enum Effect {
     Message(SendMessage),
     PicUrl(String),
+    Ban(i64, i64, u64),
+    SignIn(i64),
+    Delete(i64, String),
+    Poke(i64, i64),
+    Fetch(i64),
+    Search(i64, String),
 }
 
 struct Services(mpsc::UnboundedSender<Effect>);
@@ -93,7 +105,13 @@ impl ExtHostServices for Services {
                 online: true,
                 account: None,
             },
-            rooms: Vec::new(),
+            rooms: vec![Room {
+                room_id: ROOM_ID,
+                room_name: "测试群".into(),
+                utime: 1000,
+                unread_count: 2,
+                priority: 3,
+            }],
         }
     }
 
@@ -104,6 +122,63 @@ impl ExtHostServices for Services {
     async fn get_nt_pic_url(&self, file_id: String) -> Result<String, String> {
         self.0.send(Effect::PicUrl(file_id)).map_err(|err| err.to_string())?;
         Ok(PIC_URL.into())
+    }
+
+    async fn set_group_ban(&self, room_id: i64, user_id: i64, duration: u64) -> Result<(), String> {
+        self.0
+            .send(Effect::Ban(room_id, user_id, duration))
+            .map_err(|err| err.to_string())
+    }
+
+    async fn send_room_sign_in(&self, room_id: i64) -> Result<(), String> {
+        self.0.send(Effect::SignIn(room_id)).map_err(|err| err.to_string())
+    }
+
+    async fn delete_message(&self, room_id: i64, msg_id: String) -> Result<(), String> {
+        self.0.send(Effect::Delete(room_id, msg_id)).map_err(|err| err.to_string())
+    }
+
+    async fn send_poke(&self, room_id: i64, user_id: i64) -> Result<(), String> {
+        self.0.send(Effect::Poke(room_id, user_id)).map_err(|err| err.to_string())
+    }
+
+    async fn fetch_messages(
+        &self,
+        room_id: i64,
+        _options: Option<Value>,
+    ) -> Result<Vec<NewMessage>, String> {
+        self.0.send(Effect::Fetch(room_id)).map_err(|err| err.to_string())?;
+        Ok(vec![fixture_message("fetched-1", "hist")])
+    }
+
+    async fn search_messages(
+        &self,
+        room_id: i64,
+        keyword: String,
+        _offset: usize,
+        _sender_id: Option<i64>,
+        _start_time: Option<i64>,
+        _end_time: Option<i64>,
+    ) -> Result<Vec<NewMessage>, String> {
+        self.0.send(Effect::Search(room_id, keyword)).map_err(|err| err.to_string())?;
+        Ok(vec![fixture_message("searched-1", "hit")])
+    }
+}
+
+fn fixture_message(msg_id: &str, content: &str) -> NewMessage {
+    NewMessage {
+        room_id: ROOM_ID,
+        msg_id: msg_id.into(),
+        sender_id: 100,
+        sender_name: "测试用户".into(),
+        role: "member".into(),
+        content: content.into(),
+        time_ms: 0,
+        is_from_self: false,
+        is_admin: false,
+        is_reply: false,
+        reply_to: None,
+        files: Vec::new(),
     }
 }
 
@@ -322,6 +397,53 @@ async fn crash_backoff_and_circuit_breaker() {
     wait_for(|| fixture.host.summaries()[0].state == ExtPluginState::Failed).await;
     assert_eq!(fixture.host.summaries()[0].generation, None);
     fixture.host.shutdown().await;
+}
+
+async fn extended_events_and_actions() {
+    let mut fixture = FixtureHost::new("extended", ReloadMode::Serial).await;
+    fixture.assert_generation(1);
+    fixture.host.dispatch(HostToPlugin::JoinRequest(JoinRequest {
+        comment: String::new(),
+        group_id: Some(42),
+        group_name: "测试群".into(),
+        user_id: 200,
+        nickname: "用户".into(),
+        request_type: "group".into(),
+        post_type: "request".into(),
+        sub_type: "add".into(),
+        time: 1,
+        tips: String::new(),
+        flag: "req-1".into(),
+        source: String::new(),
+        self_id: None,
+        age: None,
+        sex: None,
+    }));
+    fixture.expect_message("join:req-1").await;
+
+    fixture.host.dispatch(HostToPlugin::DeleteMessage(DeleteMessage {
+        room_id: Some(ROOM_ID),
+        msg_id: "del-1".into(),
+    }));
+    fixture.expect_message("delete:del-1").await;
+
+    fixture.host.dispatch(HostToPlugin::MessageUpdated(MessageUpdated {
+        room_id: ROOM_ID,
+        msg_id: "upd-1".into(),
+        patch: json!({"content": "new"}),
+    }));
+    fixture.expect_message("update:upd-1").await;
+
+    fixture.dispatch("/fixture extended");
+    assert!(matches!(fixture.observe().await, Effect::Ban(ROOM_ID, 200, 30)));
+    assert!(matches!(fixture.observe().await, Effect::SignIn(ROOM_ID)));
+    assert!(matches!(fixture.observe().await, Effect::Delete(ROOM_ID, id) if id == "target-msg"));
+    assert!(matches!(fixture.observe().await, Effect::Poke(ROOM_ID, 200)));
+    assert!(matches!(fixture.observe().await, Effect::Fetch(ROOM_ID)));
+    assert!(matches!(fixture.observe().await, Effect::Search(ROOM_ID, kw) if kw == "kw"));
+    fixture.expect_message("extended:1:1").await;
+    fixture.host.shutdown().await;
+    fixture.expect_message("shutdown").await;
 }
 
 async fn wait_for(mut condition: impl FnMut() -> bool) {

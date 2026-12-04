@@ -3,8 +3,10 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use ica_ext_sdk::{HelloAck, HostToPlugin, PluginToHost, Response, SendMessage, async_trait};
-use serde_json::json;
+use ica_ext_sdk::{
+    HelloAck, HostToPlugin, NewMessage, PluginToHost, Response, SendMessage, async_trait,
+};
+use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use super::lifecycle::Instance;
@@ -16,6 +18,24 @@ pub trait ExtHostServices: Send + Sync {
     async fn hello_ack(&self) -> HelloAck;
     async fn send_message(&self, message: SendMessage) -> Result<(), String>;
     async fn get_nt_pic_url(&self, file_id: String) -> Result<String, String>;
+    async fn set_group_ban(&self, room_id: i64, user_id: i64, duration: u64) -> Result<(), String>;
+    async fn send_room_sign_in(&self, room_id: i64) -> Result<(), String>;
+    async fn delete_message(&self, room_id: i64, msg_id: String) -> Result<(), String>;
+    async fn send_poke(&self, room_id: i64, user_id: i64) -> Result<(), String>;
+    async fn fetch_messages(
+        &self,
+        room_id: i64,
+        options: Option<Value>,
+    ) -> Result<Vec<NewMessage>, String>;
+    async fn search_messages(
+        &self,
+        room_id: i64,
+        keyword: String,
+        offset: usize,
+        sender_id: Option<i64>,
+        start_time: Option<i64>,
+        end_time: Option<i64>,
+    ) -> Result<Vec<NewMessage>, String>;
 }
 
 pub(super) struct ActionContext {
@@ -45,6 +65,70 @@ impl ActionContext {
                         .get_nt_pic_url(file_id)
                         .await
                         .map(|url| Some(json!({ "url": url })))
+                };
+                self.respond(req_id, result).await;
+            }
+            PluginToHost::SetGroupBan {
+                req_id,
+                room_id,
+                user_id,
+                duration,
+            } => {
+                let result = self.services.set_group_ban(room_id, user_id, duration).await;
+                self.respond(req_id, result.map(|()| None)).await;
+            }
+            PluginToHost::SendRoomSignIn { req_id, room_id } => {
+                let result = self.services.send_room_sign_in(room_id).await;
+                self.respond(req_id, result.map(|()| None)).await;
+            }
+            PluginToHost::DeleteMessage {
+                req_id,
+                room_id,
+                msg_id,
+            } => {
+                let result = if msg_id.trim().is_empty() {
+                    Err("消息 ID 不能为空".into())
+                } else {
+                    self.services.delete_message(room_id, msg_id).await
+                };
+                self.respond(req_id, result.map(|()| None)).await;
+            }
+            PluginToHost::SendPoke {
+                req_id,
+                room_id,
+                user_id,
+            } => {
+                let result = self.services.send_poke(room_id, user_id).await;
+                self.respond(req_id, result.map(|()| None)).await;
+            }
+            PluginToHost::FetchMessages {
+                req_id,
+                room_id,
+                options,
+            } => {
+                let result =
+                    encode_messages_result(self.services.fetch_messages(room_id, options).await);
+                self.respond(req_id, result).await;
+            }
+            PluginToHost::SearchMessages {
+                req_id,
+                room_id,
+                keyword,
+                offset,
+                sender_id,
+                start_time,
+                end_time,
+            } => {
+                let result = if keyword.is_empty() {
+                    Err("搜索关键词不能为空".into())
+                } else {
+                    encode_messages_result(
+                        self.services
+                            .search_messages(
+                                room_id, keyword, offset, sender_id, start_time, end_time,
+                            )
+                            .await,
+                    )
                 };
                 self.respond(req_id, result).await;
             }
@@ -104,6 +188,16 @@ impl ActionContext {
             }
         }
     }
+}
+
+fn encode_messages_result(
+    result: Result<Vec<NewMessage>, String>,
+) -> Result<Option<Value>, String> {
+    result.and_then(|messages| {
+        serde_json::to_value(messages)
+            .map(|messages| Some(json!({ "messages": messages })))
+            .map_err(|error| format!("序列化消息列表失败：{error}"))
+    })
 }
 
 fn validate_message(message: &SendMessage) -> Result<(), String> {
