@@ -2,6 +2,7 @@
 use crate::host::BotHost;
 use std::sync::Arc;
 
+pub mod candidate;
 pub mod client;
 pub mod connection;
 pub mod event_diagnostics;

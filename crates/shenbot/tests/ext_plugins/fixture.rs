@@ -4,9 +4,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ica_ext_sdk::{
-    DeleteMessage, HelloAck, HostClient, Image, JoinRequest, MessageUpdated, NewMessage,
-    PluginHandler, PluginManifest, SendMessage, Shutdown, Subscribe, async_trait, run,
+    DeleteMessage, HelloAck, HostClient, Image, JoinRequest, MessageCandidate, MessageUpdated,
+    NewMessage, PluginHandler, PluginManifest, SendMessage, Shutdown, Subscribe, async_trait, run,
 };
+use serde_json::json;
 
 pub const PLUGIN_ID: &str = "ext_fixture";
 pub const ROOM_ID: i64 = -42;
@@ -30,6 +31,7 @@ pub async fn run_plugin(mode: String, directory: PathBuf) {
         version: "test".into(),
         subscribe: Subscribe {
             commands: vec!["/fixture ".into()],
+            message_candidates: mode == "extended",
             join_requests: mode == "extended",
             delete_messages: mode == "extended",
             message_updates: mode == "extended",
@@ -46,7 +48,13 @@ struct Fixture {
 
 #[async_trait]
 impl PluginHandler for Fixture {
-    async fn on_ready(&self, host: HostClient, _ack: HelloAck) {
+    async fn on_ready(&self, host: HostClient, ack: HelloAck) {
+        if self.mode == "extended" {
+            assert!(!ack.host_version.is_empty());
+            assert_eq!(ack.connection.generation, 1);
+            assert!(ack.startup_time_ms > 0);
+            assert!(ack.rooms[0].is_group());
+        }
         if self.mode == "crash" {
             emit(&host, "boot").await;
             std::process::exit(9);
@@ -115,10 +123,53 @@ impl PluginHandler for Fixture {
                 host.send_poke(ROOM_ID, 200).await.expect("戳一戳动作回执");
                 let fetched = host.fetch_messages(ROOM_ID, None).await.expect("拉取历史消息回执");
                 let searched = host.search_messages(ROOM_ID, "kw").await.expect("搜索消息回执");
-                emit(&host, &format!("extended:{}:{}", fetched.len(), searched.len())).await;
+                let status = host.query_host_status().await.expect("查询宿主状态回执");
+                let members = host.get_group_members(ROOM_ID).await.expect("群成员查询回执");
+                let _ = host.get_muted_group_members(ROOM_ID).await.expect("禁言成员查询回执");
+                let _ = host.get_friends().await.expect("好友列表回执");
+                let _ = host.get_groups().await.expect("群列表回执");
+                let _ = host.get_system_messages().await.expect("系统消息回执");
+                let _ = host.get_forward_messages("res-1").await.expect("转发消息回执");
+                let _ = host
+                    .fetch_messages_by_sender(ROOM_ID, 200, 0, None)
+                    .await
+                    .expect("按发送者查询回执");
+                let _ =
+                    host.fetch_messages_around(ROOM_ID, "m1", 5, 5).await.expect("上下文查询回执");
+                let _ = host.fetch_image_messages(ROOM_ID, 0, None).await.expect("图片消息回执");
+                let _ = host.get_loaded_messages(ROOM_ID, 20).await.expect("已加载缓存回执");
+                host.handle_request("group", "req-1", true).await.expect("申请处理回执");
+                host.report_read("m1").await.expect("已读上报回执");
+                host.send_merged_forward(
+                    ROOM_ID,
+                    json!([{"user_id": 200, "message": "hi"}]),
+                    None,
+                    None,
+                )
+                .await
+                .expect("合并转发回执");
+                emit(
+                    &host,
+                    &format!(
+                        "extended:{}:{}:{}:{}",
+                        fetched.len(),
+                        searched.len(),
+                        status.loaded_messages_count,
+                        members.len()
+                    ),
+                )
+                .await;
             }
             _ => emit(&host, "unexpected-routing").await,
         }
+    }
+
+    async fn on_message_candidate(&self, host: HostClient, candidate: MessageCandidate) {
+        emit(
+            &host,
+            &format!("candidate:{}", candidate.source_message_id.as_deref().unwrap_or("")),
+        )
+        .await;
     }
 
     async fn on_join_request(&self, host: HostClient, request: JoinRequest) {

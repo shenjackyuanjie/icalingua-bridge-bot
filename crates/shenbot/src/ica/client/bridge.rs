@@ -414,3 +414,35 @@ pub fn decode_query_messages(
         })
         .collect()
 }
+
+pub fn validate_forward_nodes(nodes: &Value, target: RoomId) -> Result<(), String> {
+    if target == 0 {
+        return Err("合并转发目标不能为 0".into());
+    }
+    let nodes = nodes
+        .as_array()
+        .filter(|nodes| !nodes.is_empty())
+        .ok_or_else(|| "合并转发 nodes 必须是非空 FakeMessage 数组".to_string())?;
+    for node in nodes {
+        let sender = node.get("user_id").and_then(Value::as_i64).is_some_and(|id| id > 0);
+        let message = node.get("message").is_some_and(|message| {
+            message.as_str().is_some_and(|text| !text.is_empty())
+                || message.as_array().is_some_and(|elements| {
+                    !elements.is_empty()
+                        && elements.iter().all(|element| {
+                            element
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .is_some_and(|kind| !kind.is_empty())
+                        })
+                })
+        });
+        if !sender || !message {
+            return Err("FakeMessage 需要正数 user_id 与非空 message 节点链/文本".into());
+        }
+        if node.get("time").is_some_and(|time| !time.is_i64()) {
+            return Err("FakeMessage.time 使用秒级整数时间".into());
+        }
+    }
+    Ok(())
+}

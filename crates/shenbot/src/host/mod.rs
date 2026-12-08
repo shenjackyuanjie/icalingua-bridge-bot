@@ -188,8 +188,21 @@ impl BotHost {
         generation: u64,
         message: &NewMessage,
     ) {
-        if let Some(py) = self.accepting_python() {
-            py.dispatch_ica_candidate(connection, generation, message).await;
+        let accepting_ext = self.is_accepting().then_some(self.ext.as_ref()).flatten();
+        let accepting_py = self.accepting_python();
+        if accepting_ext.is_none() && accepting_py.is_none() {
+            return;
+        }
+        let Some(candidate) =
+            crate::ica::candidate::snapshot(connection, generation, message, chrono::Utc::now())
+        else {
+            return;
+        };
+        if let Some(ext) = accepting_ext {
+            ext.dispatch_message_candidate(candidate.clone());
+        }
+        if let Some(py) = accepting_py {
+            py.dispatch_ica_candidate_snapshot(&candidate).await;
         }
     }
 

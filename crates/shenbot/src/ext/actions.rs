@@ -4,7 +4,8 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use ica_ext_sdk::{
-    HelloAck, HostToPlugin, NewMessage, PluginToHost, Response, SendMessage, async_trait,
+    GroupMember, HelloAck, HostStatus, HostToPlugin, NewMessage, PluginToHost, Response,
+    SendMessage, async_trait,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -36,6 +37,56 @@ pub trait ExtHostServices: Send + Sync {
         start_time: Option<i64>,
         end_time: Option<i64>,
     ) -> Result<Vec<NewMessage>, String>;
+    async fn query_host_status(&self) -> Result<HostStatus, String>;
+    async fn get_group_members(&self, room_id: i64) -> Result<Vec<GroupMember>, String>;
+    async fn get_muted_group_members(&self, room_id: i64) -> Result<Vec<GroupMember>, String>;
+    async fn get_friends(&self) -> Result<Vec<Value>, String>;
+    async fn get_groups(&self) -> Result<Vec<Value>, String>;
+    async fn get_system_messages(&self) -> Result<Value, String>;
+    async fn get_forward_messages(
+        &self,
+        res_id: String,
+        file_name: Option<String>,
+    ) -> Result<Vec<NewMessage>, String>;
+    async fn fetch_messages_by_sender(
+        &self,
+        room_id: i64,
+        sender_id: i64,
+        offset: usize,
+        snapshot_time: Option<i64>,
+    ) -> Result<Vec<NewMessage>, String>;
+    async fn fetch_messages_around(
+        &self,
+        room_id: i64,
+        msg_id: String,
+        before: usize,
+        after: usize,
+    ) -> Result<Vec<NewMessage>, String>;
+    async fn fetch_image_messages(
+        &self,
+        room_id: i64,
+        offset: usize,
+        end_time: Option<i64>,
+    ) -> Result<Vec<NewMessage>, String>;
+    async fn get_loaded_messages(
+        &self,
+        room_id: i64,
+        limit: usize,
+    ) -> Result<Vec<NewMessage>, String>;
+    async fn handle_request(
+        &self,
+        request_type: String,
+        flag: String,
+        accept: bool,
+    ) -> Result<(), String>;
+    async fn report_read(&self, message_id: String) -> Result<(), String>;
+    async fn send_merged_forward(
+        &self,
+        room_id: i64,
+        nodes: Value,
+        dm: Option<bool>,
+        origin: Option<i64>,
+    ) -> Result<(), String>;
 }
 
 pub(super) struct ActionContext {
@@ -132,6 +183,147 @@ impl ActionContext {
                 };
                 self.respond(req_id, result).await;
             }
+            PluginToHost::QueryHostStatus { req_id } => {
+                let result = self.services.query_host_status().await.and_then(|status| {
+                    serde_json::to_value(status)
+                        .map(Some)
+                        .map_err(|error| format!("序列化宿主状态失败：{error}"))
+                });
+                self.respond(req_id, result).await;
+            }
+            PluginToHost::GetGroupMembers { req_id, room_id } => {
+                let result = encode_list_result(
+                    self.services.get_group_members(room_id).await,
+                    "members",
+                    "群成员列表",
+                );
+                self.respond(req_id, result).await;
+            }
+            PluginToHost::GetMutedGroupMembers { req_id, room_id } => {
+                let result = encode_list_result(
+                    self.services.get_muted_group_members(room_id).await,
+                    "members",
+                    "禁言群成员列表",
+                );
+                self.respond(req_id, result).await;
+            }
+            PluginToHost::GetFriends { req_id } => {
+                let result = self
+                    .services
+                    .get_friends()
+                    .await
+                    .map(|friends| Some(json!({ "friends": friends })));
+                self.respond(req_id, result).await;
+            }
+            PluginToHost::GetGroups { req_id } => {
+                let result = self
+                    .services
+                    .get_groups()
+                    .await
+                    .map(|groups| Some(json!({ "groups": groups })));
+                self.respond(req_id, result).await;
+            }
+            PluginToHost::GetSystemMessages { req_id } => {
+                let result = self.services.get_system_messages().await.map(Some);
+                self.respond(req_id, result).await;
+            }
+            PluginToHost::GetForwardMessages {
+                req_id,
+                res_id,
+                file_name,
+            } => {
+                let result = if res_id.trim().is_empty() {
+                    Err("转发资源 ID 不能为空".into())
+                } else {
+                    encode_messages_result(
+                        self.services.get_forward_messages(res_id, file_name).await,
+                    )
+                };
+                self.respond(req_id, result).await;
+            }
+            PluginToHost::FetchMessagesBySender {
+                req_id,
+                room_id,
+                sender_id,
+                offset,
+                snapshot_time,
+            } => {
+                let result = encode_messages_result(
+                    self.services
+                        .fetch_messages_by_sender(room_id, sender_id, offset, snapshot_time)
+                        .await,
+                );
+                self.respond(req_id, result).await;
+            }
+            PluginToHost::FetchMessagesAround {
+                req_id,
+                room_id,
+                msg_id,
+                before,
+                after,
+            } => {
+                let result = if msg_id.trim().is_empty() {
+                    Err("消息 ID 不能为空".into())
+                } else {
+                    encode_messages_result(
+                        self.services.fetch_messages_around(room_id, msg_id, before, after).await,
+                    )
+                };
+                self.respond(req_id, result).await;
+            }
+            PluginToHost::FetchImageMessages {
+                req_id,
+                room_id,
+                offset,
+                end_time,
+            } => {
+                let result = encode_messages_result(
+                    self.services.fetch_image_messages(room_id, offset, end_time).await,
+                );
+                self.respond(req_id, result).await;
+            }
+            PluginToHost::GetLoadedMessages {
+                req_id,
+                room_id,
+                limit,
+            } => {
+                let result =
+                    encode_messages_result(self.services.get_loaded_messages(room_id, limit).await);
+                self.respond(req_id, result).await;
+            }
+            PluginToHost::HandleRequest {
+                req_id,
+                request_type,
+                flag,
+                accept,
+            } => {
+                let result = if !matches!(request_type.as_str(), "friend" | "group")
+                    || flag.trim().is_empty()
+                {
+                    Err("申请类型必须为 friend/group，且 flag 不能为空".into())
+                } else {
+                    self.services.handle_request(request_type, flag, accept).await
+                };
+                self.respond(req_id, result.map(|()| None)).await;
+            }
+            PluginToHost::ReportRead { req_id, message_id } => {
+                let result = if message_id.trim().is_empty() {
+                    Err("已读消息 ID 不能为空".into())
+                } else {
+                    self.services.report_read(message_id).await
+                };
+                self.respond(req_id, result.map(|()| None)).await;
+            }
+            PluginToHost::SendMergedForward {
+                req_id,
+                room_id,
+                nodes,
+                dm,
+                origin,
+            } => {
+                let result = self.services.send_merged_forward(room_id, nodes, dm, origin).await;
+                self.respond(req_id, result.map(|()| None)).await;
+            }
             PluginToHost::RequestReload { req_id, .. } => {
                 let reservation = match self.instance.upgrade() {
                     Some(instance) => instance
@@ -195,10 +387,18 @@ impl ActionContext {
 fn encode_messages_result(
     result: Result<Vec<NewMessage>, String>,
 ) -> Result<Option<Value>, String> {
-    result.and_then(|messages| {
-        serde_json::to_value(messages)
-            .map(|messages| Some(json!({ "messages": messages })))
-            .map_err(|error| format!("序列化消息列表失败：{error}"))
+    encode_list_result(result, "messages", "消息列表")
+}
+
+fn encode_list_result<T: serde::Serialize>(
+    result: Result<Vec<T>, String>,
+    field: &'static str,
+    label: &'static str,
+) -> Result<Option<Value>, String> {
+    result.and_then(|items| {
+        serde_json::to_value(items)
+            .map(|items| Some(json!({ field: items })))
+            .map_err(|error| format!("序列化{label}失败：{error}"))
     })
 }
 

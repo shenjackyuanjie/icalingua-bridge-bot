@@ -45,37 +45,7 @@ pub fn validate_mentions(value: &Value) -> PyResult<()> {
 }
 
 pub fn validate_forward_nodes(nodes: &Value, target: RoomId) -> PyResult<()> {
-    if target == 0 {
-        return Err(PyValueError::new_err("合并转发目标不能为 0"));
-    }
-    let nodes = nodes
-        .as_array()
-        .filter(|nodes| !nodes.is_empty())
-        .ok_or_else(|| PyValueError::new_err("合并转发 nodes 必须是非空 FakeMessage 数组"))?;
-    for node in nodes {
-        let sender = node.get("user_id").and_then(Value::as_i64).is_some_and(|id| id > 0);
-        let message = node.get("message").is_some_and(|message| {
-            message.as_str().is_some_and(|text| !text.is_empty())
-                || message.as_array().is_some_and(|elements| {
-                    !elements.is_empty()
-                        && elements.iter().all(|element| {
-                            element
-                                .get("type")
-                                .and_then(Value::as_str)
-                                .is_some_and(|kind| !kind.is_empty())
-                        })
-                })
-        });
-        if !sender || !message {
-            return Err(PyValueError::new_err(
-                "FakeMessage 需要正数 user_id 与非空 message 节点链/文本",
-            ));
-        }
-        if node.get("time").is_some_and(|time| !time.is_i64()) {
-            return Err(PyValueError::new_err("FakeMessage.time 使用秒级整数时间"));
-        }
-    }
-    Ok(())
+    crate::ica::client::bridge::validate_forward_nodes(nodes, target).map_err(PyValueError::new_err)
 }
 
 /// 规范化消息没有 raw 链时显式降级；不把普通文件 URL 冒充为可转发的 QQ 文件资源。

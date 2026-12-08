@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ica_ext_sdk::{
-    ConnectionState, DeleteMessage, HelloAck, HostToPlugin, JoinRequest, MessageUpdated,
-    NewMessage, Room, SendMessage, async_trait,
+    ConnectionState, DeleteMessage, GroupMember, HelloAck, HostStatus, HostToPlugin, JoinRequest,
+    MessageCandidate, MessageUpdated, NewMessage, Room, SendMessage, async_trait,
 };
 use serde_json::{Value, json};
 use shenbot::config::{ExtConfig, ExtPluginConfig, ReloadMode};
@@ -89,6 +89,20 @@ enum Effect {
     Poke(i64, i64),
     Fetch(i64),
     Search(i64, String),
+    QueryHostStatus,
+    GroupMembers(i64),
+    MutedGroupMembers(i64),
+    Friends,
+    Groups,
+    SystemMessages,
+    ForwardMessages(String),
+    FetchBySender(i64, i64),
+    FetchAround(i64, String),
+    FetchImages(i64),
+    LoadedMessages(i64, usize),
+    HandleRequest(String, String, bool),
+    ReportRead(String),
+    MergedForward(i64),
 }
 
 struct Services(mpsc::UnboundedSender<Effect>);
@@ -104,6 +118,7 @@ impl ExtHostServices for Services {
                 ready: true,
                 online: true,
                 account: None,
+                generation: 1,
             },
             rooms: vec![Room {
                 room_id: ROOM_ID,
@@ -112,6 +127,10 @@ impl ExtHostServices for Services {
                 unread_count: 2,
                 priority: 3,
             }],
+            host_version: shenbot::VERSION.into(),
+            version_str: "shenbot-fixture".into(),
+            ica_version: shenbot::ICA_VERSION.into(),
+            startup_time_ms: 1_700_000_000_000,
         }
     }
 
@@ -162,6 +181,134 @@ impl ExtHostServices for Services {
     ) -> Result<Vec<NewMessage>, String> {
         self.0.send(Effect::Search(room_id, keyword)).map_err(|err| err.to_string())?;
         Ok(vec![fixture_message("searched-1", "hit")])
+    }
+
+    async fn query_host_status(&self) -> Result<HostStatus, String> {
+        self.0.send(Effect::QueryHostStatus).map_err(|err| err.to_string())?;
+        Ok(HostStatus {
+            qq_login: true,
+            online: true,
+            self_id: 10001,
+            nick_name: "测试宿主".into(),
+            bridge_ica_version: "2.26.10".into(),
+            os_info: "test-os".into(),
+            resident_set_size: "10M".into(),
+            heap_used: "4M".into(),
+            loaded_messages_count: 3,
+            load: "0.0".into(),
+            filtered: vec![99],
+        })
+    }
+
+    async fn get_group_members(&self, room_id: i64) -> Result<Vec<GroupMember>, String> {
+        self.0.send(Effect::GroupMembers(room_id)).map_err(|err| err.to_string())?;
+        Ok(vec![GroupMember {
+            user_id: 200,
+            nickname: "成员".into(),
+            card: "群名片".into(),
+            ..Default::default()
+        }])
+    }
+
+    async fn get_muted_group_members(&self, room_id: i64) -> Result<Vec<GroupMember>, String> {
+        self.0.send(Effect::MutedGroupMembers(room_id)).map_err(|err| err.to_string())?;
+        Ok(Vec::new())
+    }
+
+    async fn get_friends(&self) -> Result<Vec<Value>, String> {
+        self.0.send(Effect::Friends).map_err(|err| err.to_string())?;
+        Ok(vec![json!({"user_id": 200})])
+    }
+
+    async fn get_groups(&self) -> Result<Vec<Value>, String> {
+        self.0.send(Effect::Groups).map_err(|err| err.to_string())?;
+        Ok(vec![json!({"group_id": 42})])
+    }
+
+    async fn get_system_messages(&self) -> Result<Value, String> {
+        self.0.send(Effect::SystemMessages).map_err(|err| err.to_string())?;
+        Ok(json!({"group": [], "friend": []}))
+    }
+
+    async fn get_forward_messages(
+        &self,
+        res_id: String,
+        _file_name: Option<String>,
+    ) -> Result<Vec<NewMessage>, String> {
+        self.0.send(Effect::ForwardMessages(res_id)).map_err(|err| err.to_string())?;
+        Ok(vec![fixture_message("fwd-1", "fwd")])
+    }
+
+    async fn fetch_messages_by_sender(
+        &self,
+        room_id: i64,
+        sender_id: i64,
+        _offset: usize,
+        _snapshot_time: Option<i64>,
+    ) -> Result<Vec<NewMessage>, String> {
+        self.0
+            .send(Effect::FetchBySender(room_id, sender_id))
+            .map_err(|err| err.to_string())?;
+        Ok(vec![fixture_message("sender-1", "by-sender")])
+    }
+
+    async fn fetch_messages_around(
+        &self,
+        room_id: i64,
+        msg_id: String,
+        _before: usize,
+        _after: usize,
+    ) -> Result<Vec<NewMessage>, String> {
+        self.0
+            .send(Effect::FetchAround(room_id, msg_id))
+            .map_err(|err| err.to_string())?;
+        Ok(vec![fixture_message("around-1", "around")])
+    }
+
+    async fn fetch_image_messages(
+        &self,
+        room_id: i64,
+        _offset: usize,
+        _end_time: Option<i64>,
+    ) -> Result<Vec<NewMessage>, String> {
+        self.0.send(Effect::FetchImages(room_id)).map_err(|err| err.to_string())?;
+        Ok(vec![fixture_message("img-1", "img")])
+    }
+
+    async fn get_loaded_messages(
+        &self,
+        room_id: i64,
+        limit: usize,
+    ) -> Result<Vec<NewMessage>, String> {
+        self.0
+            .send(Effect::LoadedMessages(room_id, limit))
+            .map_err(|err| err.to_string())?;
+        Ok(vec![fixture_message("loaded-1", "loaded")])
+    }
+
+    async fn handle_request(
+        &self,
+        request_type: String,
+        flag: String,
+        accept: bool,
+    ) -> Result<(), String> {
+        self.0
+            .send(Effect::HandleRequest(request_type, flag, accept))
+            .map_err(|err| err.to_string())
+    }
+
+    async fn report_read(&self, message_id: String) -> Result<(), String> {
+        self.0.send(Effect::ReportRead(message_id)).map_err(|err| err.to_string())
+    }
+
+    async fn send_merged_forward(
+        &self,
+        room_id: i64,
+        _nodes: Value,
+        _dm: Option<bool>,
+        _origin: Option<i64>,
+    ) -> Result<(), String> {
+        self.0.send(Effect::MergedForward(room_id)).map_err(|err| err.to_string())
     }
 }
 
@@ -434,6 +581,22 @@ async fn extended_events_and_actions() {
     }));
     fixture.expect_message("update:upd-1").await;
 
+    fixture.host.dispatch(HostToPlugin::MessageCandidate(MessageCandidate {
+        version: 1,
+        connection_generation: 1,
+        account: 10001,
+        room_id: ROOM_ID,
+        source_message_id: Some("cand-1".into()),
+        sender_id: 200,
+        is_self: false,
+        body: "/answer yes".into(),
+        quote_id: None,
+        source_time: None,
+        received_at: "2026-01-01T00:00:00Z".into(),
+        unsupported: false,
+    }));
+    fixture.expect_message("candidate:cand-1").await;
+
     fixture.dispatch("/fixture extended");
     assert!(matches!(fixture.observe().await, Effect::Ban(ROOM_ID, 200, 30)));
     assert!(matches!(fixture.observe().await, Effect::SignIn(ROOM_ID)));
@@ -441,7 +604,23 @@ async fn extended_events_and_actions() {
     assert!(matches!(fixture.observe().await, Effect::Poke(ROOM_ID, 200)));
     assert!(matches!(fixture.observe().await, Effect::Fetch(ROOM_ID)));
     assert!(matches!(fixture.observe().await, Effect::Search(ROOM_ID, kw) if kw == "kw"));
-    fixture.expect_message("extended:1:1").await;
+    assert!(matches!(fixture.observe().await, Effect::QueryHostStatus));
+    assert!(matches!(fixture.observe().await, Effect::GroupMembers(ROOM_ID)));
+    assert!(matches!(fixture.observe().await, Effect::MutedGroupMembers(ROOM_ID)));
+    assert!(matches!(fixture.observe().await, Effect::Friends));
+    assert!(matches!(fixture.observe().await, Effect::Groups));
+    assert!(matches!(fixture.observe().await, Effect::SystemMessages));
+    assert!(matches!(fixture.observe().await, Effect::ForwardMessages(id) if id == "res-1"));
+    assert!(matches!(fixture.observe().await, Effect::FetchBySender(ROOM_ID, 200)));
+    assert!(matches!(fixture.observe().await, Effect::FetchAround(ROOM_ID, id) if id == "m1"));
+    assert!(matches!(fixture.observe().await, Effect::FetchImages(ROOM_ID)));
+    assert!(matches!(fixture.observe().await, Effect::LoadedMessages(ROOM_ID, 20)));
+    assert!(
+        matches!(fixture.observe().await, Effect::HandleRequest(t, f, true) if t == "group" && f == "req-1")
+    );
+    assert!(matches!(fixture.observe().await, Effect::ReportRead(id) if id == "m1"));
+    assert!(matches!(fixture.observe().await, Effect::MergedForward(ROOM_ID)));
+    fixture.expect_message("extended:1:1:3:1").await;
     fixture.host.shutdown().await;
     fixture.expect_message("shutdown").await;
 }

@@ -300,8 +300,59 @@ struct Extended;
 
 #[async_trait::async_trait]
 impl PluginHandler for Extended {
-    async fn on_ready(&self, host: HostClient, _ack: HelloAck) {
+    async fn on_ready(&self, host: HostClient, ack: HelloAck) {
+        assert_eq!(ack.host_version, "");
+        assert_eq!(ack.version_str, "");
+        assert_eq!(ack.ica_version, "");
+        assert_eq!(ack.startup_time_ms, 0);
+        assert_eq!(ack.connection.generation, 0);
+        assert!(ack.rooms[0].is_group());
         host.info("ready log");
+    }
+
+    async fn on_message_candidate(&self, host: HostClient, candidate: MessageCandidate) {
+        assert_eq!(candidate.connection_generation, 3);
+        assert_eq!(candidate.body, "/answer ok");
+        let status = host.query_host_status().await.unwrap();
+        assert!(status.qq_login);
+        assert_eq!(status.loaded_messages_count, 5);
+        assert_eq!(status.filtered, vec![99]);
+        let members = host.get_group_members(-1).await.unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].display_name(), "群名片");
+        let muted = host.get_muted_group_members(-1).await.unwrap();
+        assert!(muted.is_empty());
+        assert_eq!(host.get_friends().await.unwrap().len(), 1);
+        assert_eq!(host.get_groups().await.unwrap().len(), 1);
+        assert_eq!(
+            host.get_system_messages().await.unwrap()["group"],
+            json!([])
+        );
+        let fwd = host.get_forward_messages("res-1").await.unwrap();
+        assert_eq!(fwd[0].msg_id, "f1");
+        let by_sender = host
+            .fetch_messages_by_sender(-1, 100, 0, Some(1000))
+            .await
+            .unwrap();
+        assert_eq!(by_sender[0].msg_id, "bs1");
+        let around = host.fetch_messages_around(-1, "m1", 5, 5).await.unwrap();
+        assert_eq!(around[0].msg_id, "ar1");
+        let imgs = host.fetch_image_messages(-1, 0, None).await.unwrap();
+        assert_eq!(imgs[0].msg_id, "im1");
+        let loaded = host.get_loaded_messages(-1, 10).await.unwrap();
+        assert_eq!(loaded[0].msg_id, "ld1");
+        host.handle_request("group", "req-flag", true)
+            .await
+            .unwrap();
+        host.report_read("m1").await.unwrap();
+        host.send_merged_forward(
+            -1,
+            json!([{"user_id": 100, "message": "hi"}]),
+            Some(false),
+            Some(-1),
+        )
+        .await
+        .unwrap();
     }
 
     async fn on_join_request(&self, host: HostClient, request: JoinRequest) {
@@ -337,6 +388,7 @@ impl PluginHandler for Extended {
 #[tokio::test]
 async fn extended_events_and_actions_preserve_v1_compatibility() {
     let old_subscribe: Subscribe = serde_json::from_value(json!({"all_messages": true})).unwrap();
+    assert!(!old_subscribe.message_candidates);
     assert!(!old_subscribe.join_requests);
     assert!(!old_subscribe.delete_messages);
     assert!(!old_subscribe.message_updates);
@@ -346,6 +398,13 @@ async fn extended_events_and_actions_preserve_v1_compatibility() {
         (old_room.utime, old_room.unread_count, old_room.priority),
         (0, 0, 0)
     );
+    assert!(old_room.is_group());
+    let dm_room: Room =
+        serde_json::from_value(json!({"room_id": 100, "room_name": "私聊"})).unwrap();
+    assert!(!dm_room.is_group());
+    let old_conn: ConnectionState =
+        serde_json::from_value(json!({"ready": true, "online": false, "account": null})).unwrap();
+    assert_eq!(old_conn.generation, 0);
 
     let mut io = Harness::start(Extended);
     io.handshake().await;
@@ -353,6 +412,121 @@ async fn extended_events_and_actions_preserve_v1_compatibility() {
     assert_eq!(log_frame["type"], "log");
     assert_eq!(log_frame["level"], "info");
     assert_eq!(log_frame["message"], "ready log");
+
+    let sample_msg = |id: &str| {
+        json!({
+            "room_id": -1, "msg_id": id, "sender_id": 1, "sender_name": "u",
+            "role": "member", "content": "c", "time_ms": 1, "is_from_self": false,
+            "is_admin": false, "is_reply": false, "files": []
+        })
+    };
+
+    io.send(json!({
+        "type": "message_candidate",
+        "version": 1,
+        "connection_generation": 3,
+        "account": 11,
+        "room_id": -1,
+        "source_message_id": "src-1",
+        "sender_id": 100,
+        "is_self": false,
+        "body": "/answer ok",
+        "quote_id": null,
+        "source_time": null,
+        "received_at": "2026-01-01T00:00:00Z",
+        "unsupported": false
+    }))
+    .await;
+
+    let status_req = io.recv().await;
+    assert_eq!(status_req["type"], "query_host_status");
+    io.reply(
+        &status_req,
+        json!({
+            "qq_login": true, "online": true, "self_id": 11, "nick_name": "bot",
+            "bridge_ica_version": "2.26.10", "os_info": "win", "resident_set_size": "10M",
+            "heap_used": "5M", "loaded_messages_count": 5, "load": "0.1", "filtered": [99]
+        }),
+    )
+    .await;
+
+    let members_req = io.recv().await;
+    assert_eq!(members_req["type"], "get_group_members");
+    assert_eq!(members_req["room_id"], -1);
+    io.reply(
+        &members_req,
+        json!({"members": [{"user_id": 200, "nickname": "昵称", "card": "群名片"}]}),
+    )
+    .await;
+
+    let muted_req = io.recv().await;
+    assert_eq!(muted_req["type"], "get_muted_group_members");
+    io.reply(&muted_req, json!({"members": []})).await;
+
+    let friends_req = io.recv().await;
+    assert_eq!(friends_req["type"], "get_friends");
+    io.reply(&friends_req, json!({"friends": [{"user_id": 200}]}))
+        .await;
+
+    let groups_req = io.recv().await;
+    assert_eq!(groups_req["type"], "get_groups");
+    io.reply(&groups_req, json!({"groups": [{"group_id": 1}]}))
+        .await;
+
+    let sys_req = io.recv().await;
+    assert_eq!(sys_req["type"], "get_system_messages");
+    io.reply(&sys_req, json!({"group": [], "friend": []})).await;
+
+    let fwd_req = io.recv().await;
+    assert_eq!(fwd_req["type"], "get_forward_messages");
+    assert_eq!(fwd_req["res_id"], "res-1");
+    io.reply(&fwd_req, json!({"messages": [sample_msg("f1")]}))
+        .await;
+
+    let by_sender_req = io.recv().await;
+    assert_eq!(by_sender_req["type"], "fetch_messages_by_sender");
+    assert_eq!(by_sender_req["sender_id"], 100);
+    assert_eq!(by_sender_req["snapshot_time"], 1000);
+    io.reply(&by_sender_req, json!({"messages": [sample_msg("bs1")]}))
+        .await;
+
+    let around_req = io.recv().await;
+    assert_eq!(around_req["type"], "fetch_messages_around");
+    assert_eq!(around_req["msg_id"], "m1");
+    assert_eq!(around_req["before"], 5);
+    assert_eq!(around_req["after"], 5);
+    io.reply(&around_req, json!({"messages": [sample_msg("ar1")]}))
+        .await;
+
+    let imgs_req = io.recv().await;
+    assert_eq!(imgs_req["type"], "fetch_image_messages");
+    io.reply(&imgs_req, json!({"messages": [sample_msg("im1")]}))
+        .await;
+
+    let loaded_req = io.recv().await;
+    assert_eq!(loaded_req["type"], "get_loaded_messages");
+    assert_eq!(loaded_req["limit"], 10);
+    io.reply(&loaded_req, json!({"messages": [sample_msg("ld1")]}))
+        .await;
+
+    let handle_req = io.recv().await;
+    assert_eq!(handle_req["type"], "handle_request");
+    assert_eq!(handle_req["request_type"], "group");
+    assert_eq!(handle_req["flag"], "req-flag");
+    assert_eq!(handle_req["accept"], true);
+    io.reply(&handle_req, Value::Null).await;
+
+    let read_req = io.recv().await;
+    assert_eq!(read_req["type"], "report_read");
+    assert_eq!(read_req["message_id"], "m1");
+    io.reply(&read_req, Value::Null).await;
+
+    let merged_req = io.recv().await;
+    assert_eq!(merged_req["type"], "send_merged_forward");
+    assert_eq!(merged_req["room_id"], -1);
+    assert_eq!(merged_req["dm"], false);
+    assert_eq!(merged_req["origin"], -1);
+    io.reply(&merged_req, Value::Null).await;
 
     io.send(json!({
         "type": "join_request",

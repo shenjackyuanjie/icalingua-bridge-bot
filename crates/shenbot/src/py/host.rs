@@ -10,8 +10,8 @@ use crate::{
     context::BotContext,
     data_struct::ica::messages::NewMessage,
     host::plugin::{PluginKind, PluginRegistry, PluginSummary},
-    ica::connection::ConnectionState,
 };
+use ica_ext_sdk::MessageCandidate;
 use pyo3::{Py, PyAny};
 use rust_socketio::asynchronous::Client;
 use std::{
@@ -93,17 +93,9 @@ impl PluginHost {
         Ok(storage::reload_plugin(self, id).await?)
     }
 
-    pub async fn dispatch_ica_candidate<T: Clone>(
-        self: &Arc<Self>,
-        connection: &ConnectionState<T>,
-        generation: u64,
-        message: &NewMessage,
-    ) {
-        if let Some(snapshot) =
-            super::ica_input::snapshot(connection, generation, message, chrono::Utc::now())
-        {
-            super::call::ica_message_candidate_py(self, &snapshot).await;
-        }
+    pub async fn dispatch_ica_candidate_snapshot(self: &Arc<Self>, candidate: &MessageCandidate) {
+        let snapshot = super::ica_input::to_json_value(candidate);
+        super::call::ica_message_candidate_py(self, &snapshot).await;
     }
 
     pub async fn dispatch_ica_message(self: &Arc<Self>, message: &NewMessage, client: &Client) {

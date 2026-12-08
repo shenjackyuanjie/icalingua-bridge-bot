@@ -1,6 +1,10 @@
 //! NDJSON v1 线协议类型；未知字段不会影响已有消息的解析。
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,6 +16,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub enum HostToPlugin {
     HelloAck(HelloAck),
     NewMessage(NewMessage),
+    MessageCandidate(MessageCandidate),
     ConnectionState(ConnectionState),
     RoomsUpdated { rooms: Vec<Room> },
     JoinRequest(JoinRequest),
@@ -73,6 +78,83 @@ pub enum PluginToHost {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         end_time: Option<i64>,
     },
+    QueryHostStatus {
+        req_id: u64,
+    },
+    GetGroupMembers {
+        req_id: u64,
+        room_id: i64,
+    },
+    GetMutedGroupMembers {
+        req_id: u64,
+        room_id: i64,
+    },
+    GetFriends {
+        req_id: u64,
+    },
+    GetGroups {
+        req_id: u64,
+    },
+    GetSystemMessages {
+        req_id: u64,
+    },
+    GetForwardMessages {
+        req_id: u64,
+        res_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_name: Option<String>,
+    },
+    FetchMessagesBySender {
+        req_id: u64,
+        room_id: i64,
+        sender_id: i64,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_time: Option<i64>,
+    },
+    FetchMessagesAround {
+        req_id: u64,
+        room_id: i64,
+        msg_id: String,
+        #[serde(default = "default_around_count")]
+        before: usize,
+        #[serde(default = "default_around_count")]
+        after: usize,
+    },
+    FetchImageMessages {
+        req_id: u64,
+        room_id: i64,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_time: Option<i64>,
+    },
+    GetLoadedMessages {
+        req_id: u64,
+        room_id: i64,
+        #[serde(default = "default_loaded_limit")]
+        limit: usize,
+    },
+    HandleRequest {
+        req_id: u64,
+        request_type: String,
+        flag: String,
+        accept: bool,
+    },
+    ReportRead {
+        req_id: u64,
+        message_id: String,
+    },
+    SendMergedForward {
+        req_id: u64,
+        room_id: i64,
+        nodes: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dm: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<i64>,
+    },
     RequestReload {
         req_id: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -109,6 +191,7 @@ pub struct Subscribe {
     pub commands: Vec<String>,
     pub all_messages: bool,
     pub system_messages: bool,
+    pub message_candidates: bool,
     pub connection_events: bool,
     pub rooms_events: bool,
     pub join_requests: bool,
@@ -123,6 +206,14 @@ pub struct HelloAck {
     pub admin_list: Vec<i64>,
     pub connection: ConnectionState,
     pub rooms: Vec<Room>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version_str: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ica_version: String,
+    #[serde(default)]
+    pub startup_time_ms: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -130,6 +221,8 @@ pub struct ConnectionState {
     pub ready: bool,
     pub online: bool,
     pub account: Option<i64>,
+    #[serde(default)]
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +235,113 @@ pub struct Room {
     pub unread_count: u64,
     #[serde(default)]
     pub priority: u8,
+}
+
+impl Room {
+    pub fn is_group(&self) -> bool {
+        self.room_id < 0
+    }
+}
+
+/// 宿主运行时 ICA 动态状态快照，字段与 Python `IcaStatus` 对齐。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct HostStatus {
+    pub qq_login: bool,
+    pub online: bool,
+    pub self_id: i64,
+    pub nick_name: String,
+    pub bridge_ica_version: String,
+    pub os_info: String,
+    pub resident_set_size: String,
+    pub heap_used: String,
+    pub loaded_messages_count: u64,
+    pub load: String,
+    pub filtered: Vec<i64>,
+}
+
+/// 实时候选消息的最小来源快照（在发送者过滤前分派）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageCandidate {
+    #[serde(default)]
+    pub version: u32,
+    pub connection_generation: u64,
+    pub account: i64,
+    pub room_id: i64,
+    #[serde(default)]
+    pub source_message_id: Option<String>,
+    pub sender_id: i64,
+    pub is_self: bool,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub quote_id: Option<String>,
+    #[serde(default)]
+    pub source_time: Option<String>,
+    pub received_at: String,
+    #[serde(default)]
+    pub unsupported: bool,
+}
+
+/// 群成员资料，字段与宿主 `GroupMember` 对齐。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct GroupMember {
+    pub user_id: i64,
+    pub nickname: String,
+    pub card: String,
+    pub remark: String,
+    pub title: String,
+    pub level: String,
+    pub role: String,
+    pub shutup_time: i64,
+}
+
+impl GroupMember {
+    /// 优先返回群名片，群名片为空时返回昵称。
+    pub fn display_name(&self) -> &str {
+        if self.card.trim().is_empty() {
+            &self.nickname
+        } else {
+            &self.card
+        }
+    }
+
+    /// 判断成员在给定 Unix 秒时间点是否仍处于禁言中。
+    pub fn is_muted_at(&self, timestamp: i64) -> bool {
+        self.shutup_time > timestamp
+    }
+
+    /// 判断成员当前是否仍处于禁言中。
+    pub fn is_muted(&self) -> bool {
+        self.is_muted_at(current_unix_timestamp())
+    }
+
+    /// 返回给定 Unix 秒时间点的剩余禁言秒数。
+    pub fn remaining_mute_seconds_at(&self, timestamp: i64) -> u64 {
+        u64::try_from(self.shutup_time.saturating_sub(timestamp)).unwrap_or(0)
+    }
+
+    /// 返回当前剩余禁言秒数。
+    pub fn remaining_mute_seconds(&self) -> u64 {
+        self.remaining_mute_seconds_at(current_unix_timestamp())
+    }
+}
+
+fn current_unix_timestamp() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+fn default_around_count() -> usize {
+    20
+}
+
+fn default_loaded_limit() -> usize {
+    200
 }
 
 /// 好友申请、加群申请或群邀请事件，字段与宿主 `JoinRequestRoom` 对齐。

@@ -2,13 +2,14 @@
 
 use std::{
     sync::{Arc, Mutex, OnceLock, RwLock},
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ica_ext_sdk::{
-    ConnectionState, DeleteMessage, HelloAck, HostToPlugin, Image, JoinRequest, MessageFile,
-    MessageUpdated, NewMessage, ReplyMessage, Room, SendMessage, async_trait,
+    ConnectionState, DeleteMessage, GroupMember, HelloAck, HostStatus, HostToPlugin, Image,
+    JoinRequest, MessageCandidate, MessageFile, MessageUpdated, NewMessage, ReplyMessage, Room,
+    SendMessage, async_trait,
 };
 use rust_socketio::asynchronous::Client;
 use serde_json::{Value, json};
@@ -17,7 +18,7 @@ use tokio::io::AsyncReadExt;
 use crate::{
     config::{ExtConfig, ExtPluginConfig},
     context::BotContext,
-    data_struct::ica::{all_rooms, files, messages},
+    data_struct::ica::{all_rooms, files, group_members, messages},
     ext::{ExtHostServices, ExtPluginHost, ExtPluginState},
     ica::{client, connection::Connection},
 };
@@ -109,6 +110,12 @@ impl ExternalBackend {
             } else {
                 self.core.dispatch(HostToPlugin::NewMessage(snapshot));
             }
+        }
+    }
+
+    pub(super) fn dispatch_message_candidate(&self, candidate: MessageCandidate) {
+        if let Some(snapshot) = self.services.message_candidate(candidate) {
+            self.core.dispatch(HostToPlugin::MessageCandidate(snapshot));
         }
     }
 
@@ -227,6 +234,7 @@ impl IcaServices {
             ready: self.ready_account(current).is_some(),
             online: current.online,
             account: current.account,
+            generation: current.generation,
         }
     }
 
@@ -291,6 +299,23 @@ impl IcaServices {
     ) -> Option<NewMessage> {
         let account = self.ready_generation(generation)?;
         Some(self.message_snapshot(account, value))
+    }
+
+    pub(super) fn message_candidate(
+        &self,
+        candidate: MessageCandidate,
+    ) -> Option<MessageCandidate> {
+        let allowed = self
+            .context
+            .config
+            .ica
+            .as_ref()
+            .is_none_or(|config| config.allows_room(candidate.room_id));
+        if !allowed {
+            return None;
+        }
+        let expected = *self.expected_account.get_or_init(|| candidate.account);
+        (candidate.account == expected).then_some(candidate)
     }
 
     fn message_snapshot(&self, account: i64, value: &messages::NewMessage) -> NewMessage {
@@ -440,12 +465,23 @@ impl IcaServices {
 impl ExtHostServices for IcaServices {
     async fn hello_ack(&self) -> HelloAck {
         let current = self.connection().current();
+        let startup_time_ms = self
+            .context
+            .startup_time()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+            .unwrap_or(0);
         HelloAck {
             client_id: self.context.client_id().to_owned(),
             self_id: self.expected_account.get().copied().or(current.account),
             admin_list: self.admin_list().to_vec(),
             connection: self.state(&current),
             rooms: self.rooms(&current),
+            host_version: crate::VERSION.to_owned(),
+            version_str: self.context.version_str(),
+            ica_version: crate::ICA_VERSION.to_owned(),
+            startup_time_ms,
         }
     }
 
@@ -606,6 +642,228 @@ impl ExtHostServices for IcaServices {
         .await?;
         self.decode_and_cache_query(generation, account, room_id, values)
     }
+
+    async fn query_host_status(&self) -> Result<HostStatus, String> {
+        let filtered = self
+            .context
+            .config
+            .ica
+            .as_ref()
+            .map_or_else(Vec::new, |config| config.filter_list.clone());
+        Ok(self.context.read_ica(|state| HostStatus {
+            qq_login: state.qq_login,
+            online: state.online_status.online,
+            self_id: state.online_status.qqid,
+            nick_name: state.online_status.nick.clone(),
+            bridge_ica_version: state.online_status.icalingua_info.ica_version.clone(),
+            os_info: state.online_status.icalingua_info.os_info.clone(),
+            resident_set_size: state.online_status.icalingua_info.resident_set_size.clone(),
+            heap_used: state.online_status.icalingua_info.heap_used.clone(),
+            loaded_messages_count: state.loaded_messages_count(),
+            load: state.online_status.icalingua_info.load.clone(),
+            filtered,
+        }))
+    }
+
+    async fn get_group_members(&self, room_id: i64) -> Result<Vec<GroupMember>, String> {
+        self.check_room(room_id)?;
+        if room_id >= 0 {
+            return Err("群成员查询只支持群聊房间".into());
+        }
+        let (generation, _, socket) = self.current_client(None)?;
+        let members = client::get_group_members(&socket, room_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.current_client(Some(generation))?;
+        Ok(members.into_iter().map(group_member_snapshot).collect())
+    }
+
+    async fn get_muted_group_members(&self, room_id: i64) -> Result<Vec<GroupMember>, String> {
+        self.check_room(room_id)?;
+        if room_id >= 0 {
+            return Err("群成员查询只支持群聊房间".into());
+        }
+        let (generation, _, socket) = self.current_client(None)?;
+        let members = client::get_muted_group_members(&socket, room_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.current_client(Some(generation))?;
+        Ok(members.into_iter().map(group_member_snapshot).collect())
+    }
+
+    async fn get_friends(&self) -> Result<Vec<Value>, String> {
+        let (generation, _, socket) = self.current_client(None)?;
+        let friends = client::bridge::get_friends(&socket, QUERY_TIMEOUT).await?;
+        self.current_client(Some(generation))?;
+        Ok(friends)
+    }
+
+    async fn get_groups(&self) -> Result<Vec<Value>, String> {
+        let (generation, _, socket) = self.current_client(None)?;
+        let groups = client::bridge::get_groups(&socket, QUERY_TIMEOUT).await?;
+        self.current_client(Some(generation))?;
+        Ok(groups)
+    }
+
+    async fn get_system_messages(&self) -> Result<Value, String> {
+        let (generation, _, socket) = self.current_client(None)?;
+        let messages = client::bridge::get_system_messages(&socket, QUERY_TIMEOUT).await?;
+        self.current_client(Some(generation))?;
+        Ok(messages)
+    }
+
+    async fn get_forward_messages(
+        &self,
+        res_id: String,
+        file_name: Option<String>,
+    ) -> Result<Vec<NewMessage>, String> {
+        if res_id.trim().is_empty() {
+            return Err("转发资源 ID 不能为空".into());
+        }
+        let (generation, account, socket) = self.current_client(None)?;
+        let values = client::bridge::get_forward_messages(
+            &socket,
+            &res_id,
+            file_name.as_deref(),
+            QUERY_TIMEOUT,
+        )
+        .await?;
+        // 合并转发资源 room_id 为 0，不混入真实会话缓存。
+        let messages = client::bridge::decode_query_messages(values, 0, false)?;
+        self.current_client(Some(generation))?;
+        Ok(messages.iter().map(|message| self.message_snapshot(account, message)).collect())
+    }
+
+    async fn fetch_messages_by_sender(
+        &self,
+        room_id: i64,
+        sender_id: i64,
+        offset: usize,
+        snapshot_time: Option<i64>,
+    ) -> Result<Vec<NewMessage>, String> {
+        self.check_room(room_id)?;
+        if sender_id <= 0 {
+            return Err("目标发言人 ID 必须为正数".into());
+        }
+        let (generation, account, socket) = self.current_client(None)?;
+        let values = client::bridge::fetch_messages_by_sender(
+            &socket,
+            room_id,
+            sender_id,
+            offset,
+            snapshot_time,
+            QUERY_TIMEOUT,
+        )
+        .await?;
+        self.decode_and_cache_query(generation, account, room_id, values)
+    }
+
+    async fn fetch_messages_around(
+        &self,
+        room_id: i64,
+        msg_id: String,
+        before: usize,
+        after: usize,
+    ) -> Result<Vec<NewMessage>, String> {
+        self.check_room(room_id)?;
+        if msg_id.trim().is_empty() {
+            return Err("消息 ID 不能为空".into());
+        }
+        let (generation, account, socket) = self.current_client(None)?;
+        let values = client::bridge::fetch_messages_around(
+            &socket,
+            room_id,
+            &msg_id,
+            before,
+            after,
+            QUERY_TIMEOUT,
+        )
+        .await?;
+        self.decode_and_cache_query(generation, account, room_id, values)
+    }
+
+    async fn fetch_image_messages(
+        &self,
+        room_id: i64,
+        offset: usize,
+        end_time: Option<i64>,
+    ) -> Result<Vec<NewMessage>, String> {
+        self.check_room(room_id)?;
+        let (generation, account, socket) = self.current_client(None)?;
+        let values =
+            client::bridge::fetch_image_messages(&socket, room_id, offset, end_time, QUERY_TIMEOUT)
+                .await?;
+        self.decode_and_cache_query(generation, account, room_id, values)
+    }
+
+    async fn get_loaded_messages(
+        &self,
+        room_id: i64,
+        limit: usize,
+    ) -> Result<Vec<NewMessage>, String> {
+        self.check_room(room_id)?;
+        let (account, loaded) = self.context.read_ica(|state| {
+            let account = self
+                .expected_account
+                .get()
+                .copied()
+                .filter(|id| *id > 0)
+                .unwrap_or(state.online_status.qqid);
+            (account, state.get_loaded_messages(room_id, limit))
+        });
+        Ok(loaded
+            .into_iter()
+            .map(|msg| self.message_snapshot(account, &messages::NewMessage::new(room_id, msg)))
+            .collect())
+    }
+
+    async fn handle_request(
+        &self,
+        request_type: String,
+        flag: String,
+        accept: bool,
+    ) -> Result<(), String> {
+        if !matches!(request_type.as_str(), "friend" | "group") || flag.trim().is_empty() {
+            return Err("申请类型必须为 friend/group，且 flag 不能为空".into());
+        }
+        let (_, _, socket) = self.current_client(None)?;
+        client::handle_request(&socket, &request_type, &flag, accept).await
+    }
+
+    async fn report_read(&self, message_id: String) -> Result<(), String> {
+        if message_id.trim().is_empty() {
+            return Err("已读消息 ID 不能为空".into());
+        }
+        let (_, _, socket) = self.current_client(None)?;
+        client::report_read(&socket, &message_id).await
+    }
+
+    async fn send_merged_forward(
+        &self,
+        room_id: i64,
+        nodes: Value,
+        dm: Option<bool>,
+        origin: Option<i64>,
+    ) -> Result<(), String> {
+        self.check_room(room_id)?;
+        client::bridge::validate_forward_nodes(&nodes, room_id)?;
+        let (_, _, socket) = self.current_client(None)?;
+        let args = vec![nodes, json!(dm.unwrap_or(room_id > 0)), json!(origin), json!(room_id)];
+        client::bridge::emit_event(&socket, "makeForward", args).await.map(|_| ())
+    }
+}
+
+fn group_member_snapshot(member: group_members::GroupMember) -> GroupMember {
+    GroupMember {
+        user_id: member.user_id,
+        nickname: member.nickname,
+        card: member.card,
+        remark: member.remark,
+        title: member.title,
+        level: member.level,
+        role: member.role,
+        shutup_time: member.shutup_time,
+    }
 }
 
 fn reply_snapshot(reply: &messages::ReplyMessage) -> ReplyMessage {
@@ -720,6 +978,23 @@ mod tests {
                     .await
                     .is_err()
             );
+            assert!(services.get_group_members(room_id).await.is_err());
+            assert!(services.get_muted_group_members(room_id).await.is_err());
+            assert!(services.fetch_messages_by_sender(room_id, 20, 0, None).await.is_err());
+            assert!(services.fetch_messages_around(room_id, "m1".into(), 5, 5).await.is_err());
+            assert!(services.fetch_image_messages(room_id, 0, None).await.is_err());
+            assert!(services.get_loaded_messages(room_id, 10).await.is_err());
+            assert!(
+                services
+                    .send_merged_forward(
+                        room_id,
+                        json!([{"user_id": 20, "message": "hi"}]),
+                        None,
+                        None,
+                    )
+                    .await
+                    .is_err()
+            );
         }
         assert!(
             services
@@ -735,5 +1010,109 @@ mod tests {
                 .unwrap_err()
                 .contains("禁言时长")
         );
+        assert!(services.get_group_members(42).await.is_err());
+        assert!(services.get_forward_messages("  ".into(), None).await.is_err());
+        assert!(services.fetch_messages_by_sender(-42, 0, 0, None).await.is_err());
+        assert!(services.fetch_messages_around(-42, " ".into(), 5, 5).await.is_err());
+        assert!(services.handle_request("invalid".into(), "f".into(), true).await.is_err());
+        assert!(services.handle_request("group".into(), " ".into(), true).await.is_err());
+        assert!(services.report_read(" ".into()).await.is_err());
+        assert!(services.send_merged_forward(-42, json!([]), None, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn hello_ack_host_status_loaded_cache_and_candidate_guards_align_with_context() {
+        let config = BotConfig {
+            enable_ica: true,
+            ica: Some(IcaConfig {
+                private_key: String::new(),
+                host: "http://127.0.0.1:1".into(),
+                self_id: 10001,
+                notice_room: Vec::new(),
+                notice_start: false,
+                admin_list: vec![99],
+                filter_list: vec![77],
+                allow_rooms: Some(vec![-42]),
+            }),
+            ..BotConfig::default()
+        };
+        let context = BotContext::new_with_http_client(
+            config,
+            tokio::runtime::Handle::current(),
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        context.update_ica(|state| {
+            state.qq_login = true;
+            state.online_status.online = true;
+            state.online_status.qqid = 10001;
+            state.online_status.nick = "测试机器人".into();
+            state.online_status.icalingua_info.ica_version = "2.26.10".into();
+            state.online_status.icalingua_info.os_info = "Windows".into();
+            state.online_status.icalingua_info.resident_set_size = "12M".into();
+            state.online_status.icalingua_info.heap_used = "8M".into();
+            state.online_status.icalingua_info.load = "0.1".into();
+            let cached = messages::Message::new_from_json(&json!({
+                "_id": "cached-1",
+                "senderId": 10001,
+                "username": "测试机器人",
+                "content": "hello",
+                "time": 1700000000000_i64
+            }))
+            .unwrap();
+            state.store_loaded_messages(-42, vec![cached], false);
+        });
+        let services = IcaServices::new(context);
+
+        let ack = services.hello_ack().await;
+        assert_eq!(ack.host_version, crate::VERSION);
+        assert_eq!(ack.ica_version, crate::ICA_VERSION);
+        assert!(ack.version_str.contains(crate::VERSION));
+        assert!(ack.startup_time_ms > 0);
+        assert_eq!(ack.connection.generation, 0);
+
+        let status = services.query_host_status().await.unwrap();
+        assert!(status.qq_login);
+        assert!(status.online);
+        assert_eq!(status.self_id, 10001);
+        assert_eq!(status.nick_name, "测试机器人");
+        assert_eq!(status.bridge_ica_version, "2.26.10");
+        assert_eq!(status.os_info, "Windows");
+        assert_eq!(status.resident_set_size, "12M");
+        assert_eq!(status.heap_used, "8M");
+        assert_eq!(status.loaded_messages_count, 1);
+        assert_eq!(status.load, "0.1");
+        assert_eq!(status.filtered, vec![77]);
+
+        let loaded = services.get_loaded_messages(-42, 10).await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].msg_id, "cached-1");
+        assert!(loaded[0].is_from_self);
+
+        let valid_candidate = MessageCandidate {
+            version: 1,
+            connection_generation: 2,
+            account: 10001,
+            room_id: -42,
+            source_message_id: Some("c1".into()),
+            sender_id: 77,
+            is_self: false,
+            body: "/answer 1".into(),
+            quote_id: None,
+            source_time: None,
+            received_at: "2026-01-01T00:00:00Z".into(),
+            unsupported: false,
+        };
+        assert!(services.message_candidate(valid_candidate.clone()).is_some());
+        let wrong_room = MessageCandidate {
+            room_id: -43,
+            ..valid_candidate.clone()
+        };
+        assert!(services.message_candidate(wrong_room).is_none());
+        let wrong_account = MessageCandidate {
+            account: 20002,
+            ..valid_candidate
+        };
+        assert!(services.message_candidate(wrong_account).is_none());
     }
 }

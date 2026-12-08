@@ -551,6 +551,7 @@ fn subscribed(subscribe: &Subscribe, event: &HostToPlugin, system_message: bool)
                     .iter()
                     .any(|prefix| !prefix.is_empty() && message.content.starts_with(prefix))
         }
+        HostToPlugin::MessageCandidate(_) => subscribe.message_candidates,
         HostToPlugin::ConnectionState(_) => subscribe.connection_events,
         HostToPlugin::RoomsUpdated { .. } => subscribe.rooms_events,
         HostToPlugin::JoinRequest(_) => subscribe.join_requests,
@@ -591,8 +592,23 @@ mod tests {
 
     #[test]
     fn subscribed_filters_extended_events_by_flag() {
-        use ica_ext_sdk::{DeleteMessage, JoinRequest, MessageUpdated};
+        use ica_ext_sdk::{DeleteMessage, JoinRequest, MessageCandidate, MessageUpdated};
         use serde_json::json;
+
+        let candidate = HostToPlugin::MessageCandidate(MessageCandidate {
+            version: 1,
+            connection_generation: 2,
+            account: 10001,
+            room_id: -42,
+            source_message_id: Some("m0".into()),
+            sender_id: 100,
+            is_self: false,
+            body: "/answer 1".into(),
+            quote_id: None,
+            source_time: None,
+            received_at: "2026-01-01T00:00:00Z".into(),
+            unsupported: false,
+        });
 
         let join = HostToPlugin::JoinRequest(JoinRequest {
             comment: String::new(),
@@ -622,16 +638,19 @@ mod tests {
         });
 
         let default_sub = Subscribe::default();
+        assert!(!subscribed(&default_sub, &candidate, false));
         assert!(!subscribed(&default_sub, &join, false));
         assert!(!subscribed(&default_sub, &delete, false));
         assert!(!subscribed(&default_sub, &update, false));
 
         let enabled = Subscribe {
+            message_candidates: true,
             join_requests: true,
             delete_messages: true,
             message_updates: true,
             ..Subscribe::default()
         };
+        assert!(subscribed(&enabled, &candidate, false));
         assert!(subscribed(&enabled, &join, false));
         assert!(subscribed(&enabled, &delete, false));
         assert!(subscribed(&enabled, &update, false));
