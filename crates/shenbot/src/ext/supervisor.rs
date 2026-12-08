@@ -15,6 +15,7 @@ use super::lifecycle::Instance;
 use super::process::{PluginChild, PluginProcess, PluginStdout};
 
 const MAX_PENDING_ACTIONS: usize = 16;
+const MAX_PLUGIN_LOG_BYTES: usize = 64 * 1024;
 
 pub(super) struct Monitor {
     pub(super) id: String,
@@ -106,13 +107,43 @@ async fn observe(
     failure
 }
 
-fn log_plugin_message(id: &str, generation: u64, level: LogLevel, message: &str) {
+fn prepare_plugin_log(message: &str, max_bytes: usize) -> (&str, bool) {
     let trimmed = message.trim_end_matches(['\r', '\n']);
-    let clean = super::process::sanitize_stderr_line(trimmed);
-    match level {
-        LogLevel::Debug => tracing::debug!(generation, "[{id}] {clean}"),
-        LogLevel::Info => tracing::info!(generation, "[{id}] {clean}"),
-        LogLevel::Warn => tracing::warn!(generation, "[{id}] {clean}"),
-        LogLevel::Error => tracing::error!(generation, "[{id}] {clean}"),
+    if trimmed.len() <= max_bytes {
+        return (trimmed, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&trimmed[..end], true)
+}
+
+fn log_plugin_message(id: &str, generation: u64, level: LogLevel, message: &str) {
+    let (body, truncated) = prepare_plugin_log(message, MAX_PLUGIN_LOG_BYTES);
+    match (level, truncated) {
+        (LogLevel::Debug, false) => tracing::debug!(generation, "[{id}] {body}"),
+        (LogLevel::Info, false) => tracing::info!(generation, "[{id}] {body}"),
+        (LogLevel::Warn, false) => tracing::warn!(generation, "[{id}] {body}"),
+        (LogLevel::Error, false) => tracing::error!(generation, "[{id}] {body}"),
+        (LogLevel::Debug, true) => tracing::debug!(generation, truncated = true, "[{id}] {body}"),
+        (LogLevel::Info, true) => tracing::info!(generation, truncated = true, "[{id}] {body}"),
+        (LogLevel::Warn, true) => tracing::warn!(generation, truncated = true, "[{id}] {body}"),
+        (LogLevel::Error, true) => tracing::error!(generation, truncated = true, "[{id}] {body}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prepare_plugin_log;
+
+    #[test]
+    fn plugin_log_preserves_newlines_and_ansi_and_truncates_utf8_safely() {
+        let raw = "\x1b[32mHTTP server started\x1b[0m\n  main: -100\r\n  dev: -200\r\n";
+        assert_eq!(
+            prepare_plugin_log(raw, 1024),
+            ("\x1b[32mHTTP server started\x1b[0m\n  main: -100\r\n  dev: -200", false)
+        );
+        assert_eq!(prepare_plugin_log("中文日志", 4), ("中", true));
     }
 }

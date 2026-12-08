@@ -335,7 +335,7 @@ async fn log_stderr(stderr: impl AsyncRead + Unpin, id: String, generation: u64)
 }
 
 /// 剥离终端 ANSI 转义序列并转义残余控制字符，同时保留普通引号和中文可读性。
-pub(super) fn sanitize_stderr_line(line: &str) -> String {
+fn sanitize_stderr_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
     while let Some(ch) = chars.next() {

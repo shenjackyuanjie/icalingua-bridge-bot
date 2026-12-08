@@ -29,7 +29,7 @@ enable_ext = true
 
 ## 开发 Rust 插件
 
-使用 [ica-ext-sdk](../crates/ica-ext-sdk/) 实现 `PluginHandler`，在异步入口调用 `ica_ext_sdk::run`。清单 ID 要与宿主配置相同。常规日志推荐通过 `HostClient::try_log` / `info` / `warn` / `debug` / `error` 发送单向 `log` 帧由宿主按对应级别直接记录；启动前及异常情况写 stderr（宿主按插件归集），**不要向 stdout 打印普通文本**。
+使用 [ica-ext-sdk](../crates/ica-ext-sdk/) 实现 `PluginHandler`，在异步入口调用 `ica_ext_sdk::run`。清单 ID 要与宿主配置相同。常规日志推荐通过 `HostClient::try_log` / `info` / `warn` / `debug` / `error` 发送单向 `log` 帧由宿主按对应级别直接记录（原样保留多行换行与 ANSI 转义符，单条上限 64 KiB）；启动前及异常情况写 stderr（宿主按插件单行清洗归集），**不要向 stdout 打印普通文本**。
 
 - stdin 和 stdout 各自承载一行一条的 UTF-8 JSON，`type` 区分消息；协议版本为 1，单行上限为 16 MiB。未识别的对象字段忽略。插件先发 `hello`，收到 `hello_ack` 后开始使用快照及动作接口。`hello_ack` 携带静态宿主元数据（`host_version`、`version_str`、`ica_version`、`startup_time_ms`），`connection` 携带连接代号 `generation`，`Room` 提供 `is_group()` 便捷判断。
 - 在 `subscribe.commands` 中只声明需要的命令前缀，宿主在派发前过滤；只有真正需要时开启全量消息、系统消息、实时候选消息（`message_candidates`，在发送者过滤前分派 `/answer`、`/submit`、`/decline` 或带引用 ID 的最小快照）、连接、房间事件，以及加群/好友申请（`join_requests`）、消息撤回（`delete_messages`）或消息更新（`message_updates`）。`Room` 快照包含 `room_id`、`room_name`、`utime`、`unread_count` 和 `priority`。历史查询与缓存加载不会作为实时消息回放。
