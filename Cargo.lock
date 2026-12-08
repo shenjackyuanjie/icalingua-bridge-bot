@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "ica-ext-sdk"
-version = "0.1.0"
+version = "0.9.8"
 dependencies = [
  "async-trait",
  "serde",
@@ -1599,7 +1599,7 @@ dependencies = [
 
 [[package]]
 name = "shenbot"
-version = "0.9.7"
+version = "0.9.8"
 dependencies = [
  "anyhow",
  "base64",
