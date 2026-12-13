@@ -90,15 +90,14 @@ pub async fn start_tailchat(
         // .on("notify:chat.message.update", wrap_callback!(events::on_message))
         // .on("notify:chat.message.addReaction", wrap_callback!(events::on_msg_update))
         .connect()
-        .await
-        .unwrap();
+        .await?;
 
     event!(Level::INFO, "{}", "已经连接到 tailchat!".green());
 
     // sleep for 500ms to wait for the connection to be established
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-    socket.emit("chat.converse.findAndJoinRoom", json!([])).await.unwrap();
+    socket.emit("chat.converse.findAndJoinRoom", json!([])).await?;
 
     event!(Level::INFO, "{}", "tailchat 已经加入房间".green());
 
@@ -121,30 +120,9 @@ pub async fn start_tailchat(
 
     stop_reciver.await.ok();
     event!(Level::INFO, "socketio client stopping");
-    match socket.disconnect().await {
-        Ok(_) => {
-            event!(Level::INFO, "socketio client stopped");
-            Ok(())
-        }
-        Err(e) => {
-            // 单独处理 SocketIoError(IncompleteResponseFromEngineIo(WebsocketError(AlreadyClosed)))
-            match e {
-                rust_socketio::Error::IncompleteResponseFromEngineIo(inner_e) => {
-                    if inner_e.is_already_closed() {
-                        event!(Level::INFO, "socketio client stopped");
-                        Ok(())
-                    } else {
-                        event!(Level::ERROR, "socketio client stopped with error: {:?}", inner_e);
-                        Err(TailchatError::SocketIoError(
-                            rust_socketio::Error::IncompleteResponseFromEngineIo(inner_e),
-                        ))
-                    }
-                }
-                e => {
-                    event!(Level::ERROR, "socketio client stopped with error: {}", e);
-                    Err(TailchatError::SocketIoError(e))
-                }
-            }
-        }
-    }
+    // rust-socketio 0.8.1 起异步 `disconnect` 是尽力而为：关闭报文发不出去（例如对端
+    // 已经断开）也返回 Ok，所以这里不再需要专门识别 "AlreadyClosed"。
+    let _ = socket.disconnect().await;
+    event!(Level::INFO, "socketio client stopped");
+    Ok(())
 }
