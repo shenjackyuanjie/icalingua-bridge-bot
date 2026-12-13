@@ -6,8 +6,8 @@ resolver = "2"
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = "1.53"
+tokio = "1.54"
 
 [patch.crates-io]
-rust_socketio = { git = "https://github.com/shenjackyuanjie/rust-socketio.git", rev = "d88ea153c32633c235b5034395b2e80b1d58c2bd" }
+rust_socketio = { git = "https://github.com/shenjackyuanjie/rust-socketio.git", rev = "f469abdd6bd1ee05ba16ad2ad24c32279a9a7090" }
 # pyo3 = { git = "https://github.com/PyO3/pyo3.git", branch = "main" }
