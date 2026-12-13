@@ -11,7 +11,7 @@ pub type ClientResult<T, E> = Result<T, E>;
 #[derive(Debug)]
 pub enum IcaError {
     /// Socket IO 链接错误
-    SocketIoError(rust_socketio::error::Error),
+    SocketIoError(rust_socketio::Error),
     /// 登录失败
     LoginFailed(String),
     /// bridge 明确拒绝鉴权，不能通过重连恢复。
@@ -31,7 +31,7 @@ pub enum IcaError {
 #[derive(Debug)]
 pub enum TailchatError {
     /// Socket IO 链接错误
-    SocketIoError(rust_socketio::error::Error),
+    SocketIoError(rust_socketio::Error),
     /// reqwest 相关错误
     ReqwestError(reqwest::Error),
     /// 登录失败

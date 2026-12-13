@@ -42,7 +42,7 @@ reqwest = { version = "0.13", optional = true, default-features = false, feature
 md-5 = { version = "0.11", optional = true }
 
 # ica & tailchat (socketio)
-rust_socketio = { version = "0.7", features = ["async", "rustls-tls-native-roots"], default-features = false, optional = true }
+rust_socketio = { version = "0.8", features = ["async", "rustls-tls-native-roots"], default-features = false, optional = true }
 
 # data
 serde.workspace = true

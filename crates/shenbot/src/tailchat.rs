@@ -130,7 +130,7 @@ pub async fn start_tailchat(
             // 单独处理 SocketIoError(IncompleteResponseFromEngineIo(WebsocketError(AlreadyClosed)))
             match e {
                 rust_socketio::Error::IncompleteResponseFromEngineIo(inner_e) => {
-                    if inner_e.to_string().contains("AlreadyClosed") {
+                    if inner_e.is_already_closed() {
                         event!(Level::INFO, "socketio client stopped");
                         Ok(())
                     } else {
