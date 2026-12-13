@@ -9,5 +9,5 @@ serde_json = "1.0"
 tokio = "1.54"
 
 [patch.crates-io]
-rust_socketio = { git = "https://github.com/shenjackyuanjie/rust-socketio.git", rev = "d29a1b9b24b31438eace011b4797c685fc33848a" }
+rust_socketio = { git = "https://github.com/shenjackyuanjie/rust-socketio.git", rev = "ffd3dcfa274ad16fc837ece966d750ce6493f574" }
 # pyo3 = { git = "https://github.com/PyO3/pyo3.git", branch = "main" }
