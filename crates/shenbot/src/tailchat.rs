@@ -97,7 +97,11 @@ pub async fn start_tailchat(
     // sleep for 500ms to wait for the connection to be established
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-    socket.emit("chat.converse.findAndJoinRoom", json!([])).await?;
+    if let Err(e) = socket.emit("chat.converse.findAndJoinRoom", json!([])).await {
+        // 已经连上但入房失败：有界地断开，别让写阻塞拖住失败上报。
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), socket.disconnect()).await;
+        return Err(e.into());
+    }
 
     event!(Level::INFO, "{}", "tailchat 已经加入房间".green());
 
