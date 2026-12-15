@@ -49,7 +49,6 @@ fn payload_args(payload: &Payload) -> Vec<JsonValue> {
     match payload {
         Payload::Text(values) => values.clone(),
         Payload::Binary(bytes) => vec![json!(bytes.to_vec())],
-        _ => Vec::new(),
     }
 }
 

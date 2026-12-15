@@ -61,7 +61,6 @@ pub async fn any_event(event: Event, payload: Payload, _client: Client, _status:
                 println!("|{value}");
             }
         }
-        _ => (),
     }
 }
 

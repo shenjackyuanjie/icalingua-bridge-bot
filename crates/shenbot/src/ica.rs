@@ -81,7 +81,6 @@ fn payload_summary(payload: &Payload) -> String {
             format!("Bridge 错误通知（{} 个参数，原始内容不写日志）", values.len())
         }
         Payload::Binary(_) => "二进制错误详情".to_string(),
-        _ => "无错误详情".to_string(),
     }
 }
 

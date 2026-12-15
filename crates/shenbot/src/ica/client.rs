@@ -42,7 +42,6 @@ fn ack_payload_values(payload: Payload) -> Vec<JsonValue> {
             values
         }
         Payload::Binary(bytes) => vec![json!(bytes.to_vec())],
-        _ => Vec::new(),
     }
 }
 
