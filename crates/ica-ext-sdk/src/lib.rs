@@ -5,6 +5,7 @@ use std::{error::Error, fmt, io, str};
 pub mod framing;
 pub mod protocol;
 mod runtime;
+pub mod utils;
 
 pub use async_trait::async_trait;
 pub use framing::{FrameReader, MAX_LINE_BYTES, encode_frame, read_frame, write_frame};

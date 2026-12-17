@@ -126,6 +126,49 @@ async fn echo(host: &HostClient, to: Option<String>, text: String) {
     .unwrap();
 }
 
+struct UpgradeHandler;
+
+#[async_trait::async_trait]
+impl PluginHandler for UpgradeHandler {
+    async fn on_message(&self, host: HostClient, msg: NewMessage) {
+        let upgrade = crate::utils::CargoUpgrade {
+            command: "/test",
+            package: "fixture",
+            workspace: "missing-upgrade-workspace",
+        };
+        if !upgrade.handle(&host, &msg).await {
+            echo(&host, Some(msg.msg_id), "business".into()).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn upgrade_requires_host_admin_and_rejects_extra_arguments_before_build() {
+    let mut io = Harness::start(UpgradeHandler);
+    io.handshake().await;
+    // 即使是群主，也不能用群身份代替宿主授权。无效参数不得透传给 git。
+    for (command, admin, expected) in [
+        ("/test upgrade git", false, "宿主管理员"),
+        ("/test upgrade git --force", true, "用法"),
+        ("/test upgrade", true, "工作区"),
+    ] {
+        io.send(json!({
+            "type":"new_message", "room_id":-1, "msg_id":"upgrade", "sender_id":2,
+            "sender_name":"test", "role":"owner", "content":command, "time_ms":10,
+            "is_from_self":false, "is_admin":admin, "is_reply":false, "files":[]
+        }))
+        .await;
+        let reply = io.recv().await;
+        assert_eq!(reply["type"], "send_message");
+        assert_eq!(reply["reply_to"], "upgrade");
+        assert!(reply["text"].as_str().unwrap().contains(expected));
+        io.reply(&reply, Value::Null).await;
+    }
+    io.send(json!({"type":"shutdown", "reason":"host_exit", "grace_ms":1000}))
+        .await;
+    io.finish().await;
+}
+
 struct Concurrent {
     ready: AtomicBool,
 }

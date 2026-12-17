@@ -9,6 +9,26 @@ ica-bot 原生外部进程插件 SDK。运行 `cargo build -p ica-ext-sdk --exam
 - `HostClient` 可以克隆；每个动作等待自己的回执。SDK 不自动超时或重发；本地取消等待、超时或 `SdkError::Closed` 都不能证明宿主没有执行。`SdkError::Rejected` 表示宿主明确返回失败回执。
 - 收到 `shutdown` 后不再派发新事件，立即与已开始的回调并行执行 `on_shutdown`。宽限期内双方继续交换动作与回执。若插件自行派生后台任务，应在 `on_shutdown` 里等待它们；SDK 等待已跟踪回调结束或宽限到期。
 
+## 可选：管理员构建并热重载
+
+在插件原有的房间、停机检查之后，业务解析之前调用。清单要启用 `allow_self_reload = true`，`working_dir` 指向受信任的本地源码工作区，`binary` 指向该工作区的 `target/release/<包名>`（Windows 为 `.exe`）。插件应订阅对应命令。
+
+```rust,ignore
+const UPGRADE: ica_ext_sdk::utils::CargoUpgrade = ica_ext_sdk::utils::CargoUpgrade {
+    command: "/demo",
+    package: env!("CARGO_PKG_NAME"),
+    workspace: ".",
+};
+if UPGRADE.handle(&host, &msg).await {
+    return;
+}
+```
+
+- `/demo upgrade`：`cargo build --release --locked`，仅构建与包同名的二进制，成功才请求宿主重载自己。`/demo upgrade git` 先检查已跟踪文件没有未提交修改，再通过当前分支的已配置上游 `git pull --ff-only --no-rebase`。不自动回退已拉取的源码。
+- 仅信任 `NewMessage.is_admin`（宿主管理员），忽略自发消息和引用。参数、目标和路径来自插件，不接受聊天传入的 URL、分支或命令。需要登记发送队列的插件可使用 `handle_with` 自定义回执发送。
+- 使用工作区 `target` 下的文件锁防止并发升级。Git 拉取限时 120 秒，构建限时 15 分钟。构建输出不进入协议管道或聊天，失败时在工作区手动重现。受理不代表新版本已启动。
+- 该功能会以 Bot 用户身份编译并运行本地或上游代码。仅对可信仓库和管理员开放，Git 凭据须可非交互使用；如无需自升级，不要在插件中接入此工具。宿主开关只限制重载，不限制子进程构建。
+
 ## 宿主接口
 
 - 双方使用[线协议类型](src/protocol.rs)；消息由顶层 `type` 区分。正文限制为 16 MiB，不含 LF 或 CRLF；使用 `FrameReader` 和 `encode_frame` 共用边界检查。`HelloAck`、`ConnectionState`、`Subscribe` 和 `Room` 新增字段均带 `#[serde(default)]`，`PluginHandler` 新增事件回调（`on_message_candidate`、`on_join_request`、`on_delete_message`、`on_message_updated`）均带默认空实现，兼容既有 v1 插件。`Room::is_group()` 判断是否为群聊（`room_id < 0`）。
