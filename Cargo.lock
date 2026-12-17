@@ -1322,8 +1322,8 @@ dependencies = [
 
 [[package]]
 name = "rust_engineio"
-version = "0.8.1"
-source = "git+https://github.com/shenjackyuanjie/rust-socketio.git?rev=ffd3dcfa274ad16fc837ece966d750ce6493f574#ffd3dcfa274ad16fc837ece966d750ce6493f574"
+version = "0.9.0"
+source = "git+https://github.com/shenjackyuanjie/rust-socketio.git?tag=v0.9.0#c0665559a21e68937ee9f3d2cb070e3e743805c5"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1343,8 +1343,8 @@ dependencies = [
 
 [[package]]
 name = "rust_socketio"
-version = "0.8.1"
-source = "git+https://github.com/shenjackyuanjie/rust-socketio.git?rev=ffd3dcfa274ad16fc837ece966d750ce6493f574#ffd3dcfa274ad16fc837ece966d750ce6493f574"
+version = "0.9.0"
+source = "git+https://github.com/shenjackyuanjie/rust-socketio.git?tag=v0.9.0#c0665559a21e68937ee9f3d2cb070e3e743805c5"
 dependencies = [
  "async-stream",
  "backoff",

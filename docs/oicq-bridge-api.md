@@ -139,7 +139,7 @@ file_manager_request(group_id, event, args=None, timeout=15.0)
 
 ## Windows 构建与验证
 
-使用 Rust 1.88+、Visual Studio x64 C++ 开发环境和匹配 PyO3 的 Python，推荐 Python 3.12。下面只改变当前 PowerShell 进程的环境，从 Bot 仓库根执行：
+构建 `shenbot` 宿主使用 Rust 1.95+、Visual Studio x64 C++ 开发环境和匹配 PyO3 的 Python，推荐 Python 3.12。下面只改变当前 PowerShell 进程的环境，从 Bot 仓库根执行：
 
 ```powershell
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"

@@ -20,7 +20,7 @@
 
 ## 通用环境准备
 
-- 安装 Rust 1.88+ 和 Python；使用插件市场最新依赖时需要 Python 3.10+，推荐 Python 3.12。Windows 编译需要 Visual Studio C++ Build Tools，并在 x64 开发者命令环境中运行 Cargo。
+- 构建 `shenbot` 宿主需要 Rust 1.95+ 和 Python；独立的 `ica-ext-sdk` 仍支持 Rust 1.88+。使用插件市场最新依赖时需要 Python 3.10+，推荐 Python 3.12。Windows 编译需要 Visual Studio C++ Build Tools，并在 x64 开发者命令环境中运行 Cargo。
 
 ```powershell
 # 你可以使用你自己的方法安装 Python
