@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use colored::Colorize;
 use futures_util::future::BoxFuture;
 use rust_socketio::asynchronous::{Client, ClientBuilder};
-use rust_socketio::{Event, Payload, TransportType, async_callback};
+use rust_socketio::{Event, Payload, TransportType};
 use serde_json::Value as JsonValue;
 use tokio::sync::mpsc;
 use tracing::{Level, event, span};
@@ -27,9 +27,12 @@ use crate::error::{ClientResult, IcaError};
 pub const ICA_PROTOCOL_VERSION: &str = "2.26.10";
 const MAX_RECONNECT_ATTEMPTS: usize = 5;
 const MAX_RECONNECT_BACKOFF_SECS: u64 = 30;
+const NAMESPACE_TIMEOUT: Duration = Duration::from_secs(15);
+const BRIDGE_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 enum ConnectionSignal {
+    Authenticated,
     Disconnected,
     AuthFailed(String),
     Fatal(String),
@@ -38,7 +41,7 @@ enum ConnectionSignal {
 impl ConnectionSignal {
     fn terminal_error(self) -> Option<IcaError> {
         match self {
-            Self::Disconnected => None,
+            Self::Authenticated | Self::Disconnected => None,
             Self::AuthFailed(message) => Some(IcaError::AuthFailed(message)),
             Self::Fatal(message) => Some(IcaError::Fatal(message)),
         }
@@ -57,7 +60,7 @@ struct ReconnectState {
 }
 
 impl ReconnectState {
-    fn connected(&mut self) { self.attempts = 0; }
+    fn authenticated(&mut self) { self.attempts = 0; }
 
     fn next_retry(&mut self) -> Option<(usize, Duration)> {
         if self.attempts >= MAX_RECONNECT_ATTEMPTS {
@@ -70,8 +73,46 @@ impl ReconnectState {
 
 async fn wait_for_retry(delay: Duration, stop_receiver: &mut StopGetter) -> bool {
     tokio::select! {
-        _ = tokio::time::sleep(delay) => true,
+        biased;
         _ = stop_receiver => false,
+        _ = tokio::time::sleep(delay) => true,
+    }
+}
+
+enum Authentication {
+    Ready,
+    Stopped,
+    Retry(&'static str),
+    Rejected(IcaError),
+}
+
+async fn wait_for_authentication(
+    signal_rx: &mut mpsc::UnboundedReceiver<ConnectionSignal>,
+    stop: &mut StopGetter,
+) -> Authentication {
+    tokio::select! {
+        biased;
+        _ = stop => Authentication::Stopped,
+        signal = signal_rx.recv() => match signal {
+            Some(ConnectionSignal::Authenticated) => Authentication::Ready,
+            Some(ConnectionSignal::Disconnected) | None => Authentication::Retry("Bridge 应用鉴权完成前连接断开"),
+            Some(ConnectionSignal::AuthFailed(message)) => Authentication::Rejected(IcaError::AuthFailed(message)),
+            Some(ConnectionSignal::Fatal(message)) => Authentication::Rejected(IcaError::Fatal(message)),
+        },
+        _ = tokio::time::sleep(BRIDGE_AUTH_TIMEOUT) => Authentication::Retry("Bridge 应用鉴权超时"),
+    }
+}
+
+impl ReconnectState {
+    async fn wait(&mut self, reason: String, stop: &mut StopGetter) -> Result<bool, IcaError> {
+        let Some((attempt, delay)) = self.next_retry() else {
+            return Err(IcaError::ReconnectExhausted {
+                attempts: MAX_RECONNECT_ATTEMPTS,
+                last_error: reason,
+            });
+        };
+        event!(Level::WARN, %reason, attempt, max_attempts = MAX_RECONNECT_ATTEMPTS, delay_secs = delay.as_secs(), "等待 ICA 重连");
+        Ok(wait_for_retry(delay, stop).await)
     }
 }
 
@@ -91,6 +132,7 @@ fn build_client(
     connection_generation: u64,
 ) -> ClientBuilder {
     let disconnect_tx = signal_tx.clone();
+    let authenticated_tx = signal_tx.clone();
     let auth_failed_tx = signal_tx.clone();
     let signing_failed_tx = signal_tx.clone();
     let fatal_tx = signal_tx.clone();
@@ -104,6 +146,7 @@ fn build_client(
         .transport_type(TransportType::Websocket)
         // 重连只由 start_ica 监督并创建新连接代，不能让库在旧代内部替换 socket。
         .reconnect(false)
+        .reconnect_on_disconnect(false)
         .on_any(crate::async_any_callback_with_state!(events::any_event, host))
         .on(
             Event::Close,
@@ -137,20 +180,28 @@ fn build_client(
                     Payload::Text(values) => values.first().and_then(JsonValue::as_str),
                     _ => None,
                 };
-                let is_auth_failed = message_name == Some("authFailed");
+                let signal = match message_name {
+                    Some("authSucceed") => Some(ConnectionSignal::Authenticated),
+                    Some("authFailed") => {
+                        Some(ConnectionSignal::AuthFailed(payload_summary(&payload)))
+                    }
+                    _ => None,
+                };
                 let is_handshake =
                     matches!(message_name, Some("authSucceed" | "authFailed" | "authRequired"));
-                let summary = payload_summary(&payload);
                 if !is_handshake {
                     events::bridge_event(&payload, &client, &host, "message").await;
                 }
                 events::connect_callback(payload, client).await;
-                if is_auth_failed {
-                    let _ = signal_tx.send(ConnectionSignal::AuthFailed(summary));
+                if let Some(signal) = signal {
+                    let _ = signal_tx.send(signal);
                 }
             })
         })
-        .on("authSucceed", async_callback!(events::connect_callback))
+        .on("authSucceed", move |_, _| {
+            let _ = authenticated_tx.send(ConnectionSignal::Authenticated);
+            Box::pin(async {})
+        })
         .on(
             "authFailed",
             move |payload: Payload, client: Client| -> BoxFuture<'static, ()> {
@@ -291,67 +342,101 @@ pub async fn start_ica(
         let started = Instant::now();
         // RAII 同时覆盖正常断线、连接失败、停止和监督任务被取消。
         let connection = host.ica_connection().begin();
-        let socket =
-            match build_client(config, signal_tx, &host, connection.generation).connect().await {
-                Ok(client) => {
-                    event!(
-                        Level::INFO,
-                        "{}",
-                        format!("socketio connected time: {:?}", started.elapsed()).on_cyan()
-                    );
-                    reconnect.connected();
-                    client
-                }
-                Err(error) => {
-                    host.ica_connection().disconnect(connection.generation);
-                    event!(Level::ERROR, "socketio connect failed: {error}");
-                    let Some((attempt, delay)) = reconnect.next_retry() else {
-                        return Err(IcaError::ReconnectExhausted {
-                            attempts: MAX_RECONNECT_ATTEMPTS,
-                            last_error: error.to_string(),
-                        });
-                    };
-                    event!(
-                        Level::WARN,
-                        "{} 秒后进行第 {}/{} 次 ICA 重连",
-                        delay.as_secs(),
-                        attempt,
-                        MAX_RECONNECT_ATTEMPTS
-                    );
-                    if wait_for_retry(delay, &mut stop_receiver).await {
-                        continue 'connect;
-                    }
-                    return Ok(());
-                }
-            };
-
-        if config.notice_start && !startup_notice_sent {
-            startup_notice_sent = true;
-            for room in config.notice_room.iter().filter(|id| config.allows_room(**id)) {
-                let startup_msg = crate::data_struct::ica::messages::SendMessage::new(
-                    format!("{}\n启动成功", host.context.version_str()),
-                    *room,
-                    None,
+        let connecting = build_client(config, signal_tx, &host, connection.generation)
+            .connect_confirmed(NAMESPACE_TIMEOUT);
+        let connected = tokio::select! {
+            biased;
+            _ = &mut stop_receiver => return Ok(()),
+            result = connecting => result,
+        };
+        let socket = match connected {
+            Ok(client) => {
+                event!(
+                    Level::INFO,
+                    "{}",
+                    format!("Socket.IO 命名空间已确认，耗时 {:?}", started.elapsed()).on_cyan()
                 );
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                event!(Level::INFO, "发送启动消息到房间: {room}");
-                if let Err(error) =
-                    socket.emit("sendMessage", serde_json::to_value(startup_msg).unwrap()).await
-                {
-                    event!(Level::INFO, "启动信息发送失败 房间:{room}|e:{error}");
+                client
+            }
+            Err(error) => {
+                host.ica_connection().disconnect(connection.generation);
+                let reason = match error {
+                    rust_socketio::Error::NamespaceRejected(_) => {
+                        return Err(IcaError::AuthFailed("Socket.IO 命名空间被拒绝".into()));
+                    }
+                    rust_socketio::Error::NamespaceTimeout => {
+                        "等待 Socket.IO 命名空间确认超时".into()
+                    }
+                    error => error.to_string(),
+                };
+                if reconnect.wait(reason, &mut stop_receiver).await? {
+                    continue 'connect;
+                }
+                return Ok(());
+            }
+        };
+
+        match wait_for_authentication(&mut signal_rx, &mut stop_receiver).await {
+            Authentication::Ready => {
+                reconnect.authenticated();
+                event!(Level::INFO, "Bridge 应用鉴权成功");
+            }
+            other => {
+                host.ica_connection().disconnect(connection.generation);
+                let _ = socket.disconnect().await;
+                match other {
+                    Authentication::Stopped => return Ok(()),
+                    Authentication::Rejected(error) => return Err(error),
+                    Authentication::Retry(reason) => {
+                        if reconnect.wait(reason.into(), &mut stop_receiver).await? {
+                            continue 'connect;
+                        }
+                        return Ok(());
+                    }
+                    Authentication::Ready => unreachable!(),
                 }
             }
         }
 
+        let notice_then_wait = async {
+            if config.notice_start && !startup_notice_sent {
+                for room in config.notice_room.iter().filter(|id| config.allows_room(**id)) {
+                    let startup_msg = crate::data_struct::ica::messages::SendMessage::new(
+                        format!("{}\n启动成功", host.context.version_str()),
+                        *room,
+                        None,
+                    );
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    // 一旦尝试发送就不重放；没有结果不能证明对端未执行。
+                    startup_notice_sent = true;
+                    if let Err(error) =
+                        socket.emit("sendMessage", serde_json::to_value(startup_msg).unwrap()).await
+                    {
+                        event!(Level::INFO, %error, "启动通知发送失败");
+                    }
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+
         event!(Level::INFO, "{}", "ica client waiting for stop signal".purple());
         let signal = tokio::select! {
+            biased;
             _ = &mut stop_receiver => {
                 event!(Level::INFO, "{}", "socketio client stopping".yellow());
                 host.ica_connection().disconnect(connection.generation);
                 let _ = socket.disconnect().await;
                 return Ok(());
             }
-            signal = signal_rx.recv() => signal,
+            signal = async {
+                loop {
+                    let signal = signal_rx.recv().await;
+                    if !matches!(signal, Some(ConnectionSignal::Authenticated)) {
+                        break signal;
+                    }
+                }
+            } => signal,
+            _ = notice_then_wait => unreachable!("通知完成后继续等待停止或断开"),
         };
 
         host.ica_connection().disconnect(connection.generation);
@@ -360,9 +445,7 @@ pub async fn start_ica(
         if let Some(error) = signal.and_then(ConnectionSignal::terminal_error) {
             return Err(error);
         }
-        let (_, delay) = reconnect.next_retry().expect("成功连接后第一次断线必须允许重连");
-        event!(Level::WARN, "{} 秒后重连 ICA", delay.as_secs());
-        if wait_for_retry(delay, &mut stop_receiver).await {
+        if reconnect.wait("ICA 连接已断开".into(), &mut stop_receiver).await? {
             continue 'connect;
         }
         return Ok(());
@@ -373,7 +456,10 @@ pub async fn start_ica(
 mod reconnect_tests {
     use std::time::Duration;
 
-    use super::{ConnectionSignal, ReconnectState, reconnect_delay, wait_for_retry};
+    use super::{
+        Authentication, ConnectionSignal, ReconnectState, reconnect_delay, wait_for_authentication,
+        wait_for_retry,
+    };
     use crate::error::IcaError;
 
     #[test]
@@ -390,7 +476,7 @@ mod reconnect_tests {
             assert_eq!(state.next_retry().unwrap().0, expected);
         }
         assert!(state.next_retry().is_none());
-        state.connected();
+        state.authenticated();
         assert_eq!(state.next_retry().unwrap().0, 1);
     }
 
@@ -399,6 +485,24 @@ mod reconnect_tests {
         let (stop_sender, mut stop_receiver) = tokio::sync::oneshot::channel();
         stop_sender.send(()).unwrap();
         assert!(!wait_for_retry(Duration::from_secs(60), &mut stop_receiver).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bridge_authentication_waits_for_success_and_times_out_independently() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_stop, mut stopped) = tokio::sync::oneshot::channel();
+        let waiting = wait_for_authentication(&mut rx, &mut stopped);
+        tokio::pin!(waiting);
+        assert!(tokio::time::timeout(Duration::from_secs(2), &mut waiting).await.is_err());
+        tx.send(ConnectionSignal::Authenticated).unwrap();
+        assert!(matches!(waiting.await, Authentication::Ready));
+
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_stop, mut stopped) = tokio::sync::oneshot::channel();
+        assert!(matches!(
+            wait_for_authentication(&mut rx, &mut stopped).await,
+            Authentication::Retry("Bridge 应用鉴权超时")
+        ));
     }
 
     #[test]
