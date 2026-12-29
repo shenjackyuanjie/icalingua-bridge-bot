@@ -8,7 +8,7 @@ use std::{
     },
     ptr::{null, null_mut},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use tokio::net::windows::named_pipe::NamedPipeServer;
@@ -51,7 +51,8 @@ impl Pipe {
                 access | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
                 PIPE_REJECT_REMOTE_CLIENTS,
                 1,
-                64 * 1024,
+                // 大帧主要经 stdin 传给插件；stdout / stderr 的入向配额不变。
+                if parent_reads { 64 * 1024 } else { 128 * 1024 },
                 64 * 1024,
                 0,
                 null(),
@@ -156,8 +157,7 @@ impl<'a> PendingWrite<'a> {
         loop {
             match self.result(false) {
                 Err(error) if error.raw_os_error() == Some(ERROR_IO_INCOMPLETE as i32) => {
-                    // 只有遇到子进程背压时才等待，且不占用 Tokio 阻塞线程。
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    ready::wait(self.pipe).await?;
                 }
                 result => {
                     self.pending = false;
@@ -195,9 +195,91 @@ impl Drop for PendingWrite<'_> {
     }
 }
 
+// 每条 stdin 同时只有一次写，且未关联 IOCP。OVERLAPPED.hEvent 为 NULL，
+// 因此等待这一个写端句柄即可；如改成并行写，必须为每次写分配独立的事件。
+mod ready {
+    use std::{
+        ffi::c_void,
+        io,
+        os::windows::io::{AsRawHandle, OwnedHandle},
+        ptr,
+        sync::Arc,
+    };
+    use tokio::sync::Notify;
+    use windows_sys::Win32::System::Threading::{
+        CloseThreadpoolWait, CreateThreadpoolWait, DisassociateCurrentThreadFromCallback,
+        PTP_CALLBACK_INSTANCE, PTP_WAIT, SetThreadpoolWait, WaitForThreadpoolWaitCallbacks,
+    };
+
+    // 在异步取消和正常完成两条路径上，先撤销等待再销毁回调上下文。
+    struct Registration(PTP_WAIT);
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            // SAFETY: 当前对象独占此等待句柄。先阻止新回调，再取消排队回调、等待
+            // 已开始的回调脱离上下文，最后才释放线程池等待对象。
+            unsafe {
+                SetThreadpoolWait(self.0, ptr::null_mut(), ptr::null());
+                WaitForThreadpoolWaitCallbacks(self.0, 1);
+                CloseThreadpoolWait(self.0);
+            }
+        }
+    }
+
+    unsafe extern "system" fn wake(
+        instance: PTP_CALLBACK_INSTANCE,
+        context: *mut c_void,
+        _: PTP_WAIT,
+        _: u32,
+    ) {
+        // SAFETY: wait 中的 signal 在 Registration 解绑完成前一直有效。复制后不再
+        // 访问借用地址；先脱离等待者再唤醒，避免和析构中的回调收尾互等。
+        let signal = unsafe { (&*context.cast::<Arc<Notify>>()).clone() };
+        unsafe { DisassociateCurrentThreadFromCallback(instance) };
+        signal.notify_one();
+    }
+
+    pub(super) async fn wait(pipe: &OwnedHandle) -> io::Result<()> {
+        let signal = Arc::new(Notify::new());
+        let context = ptr::from_ref(&signal).cast_mut().cast();
+        // SAFETY: 开始 poll 后 future 已固定，signal 不会移出；下方 registration
+        // 晚于 signal 声明，取消时按逆序销毁。pipe 由调用方独占并借用至等待结束。
+        let raw = unsafe { CreateThreadpoolWait(Some(wake), context, ptr::null()) };
+        if raw == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let registration = Registration(raw);
+        // 一次性等待。若写入已完成，句柄此时已发信号；先到的通知由 Notify 保留。
+        unsafe { SetThreadpoolWait(registration.0, pipe.as_raw_handle(), ptr::null()) };
+        signal.notified().await;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn large_write_wakes_and_keeps_frames_in_order() -> io::Result<()> {
+        use std::io::Read as _;
+        let (mut stdin, mut peer) = Pipe::new(false)?.into_stdin();
+        let frame = vec![0x61; 1024 * 1024];
+        let op = PendingWrite::start(&stdin.0, &frame)?;
+        assert_eq!(op.result(false).unwrap_err().raw_os_error(), Some(ERROR_IO_INCOMPLETE as i32));
+        let reader = tokio::task::spawn_blocking(move || -> io::Result<()> {
+            let mut received = vec![0; 1024 * 1024 + 4];
+            peer.read_exact(&mut received)?;
+            assert!(received[..1024 * 1024].iter().all(|&x| x == 0x61));
+            assert_eq!(&received[1024 * 1024..], b"tail");
+            Ok(())
+        });
+        let written = tokio::time::timeout(Duration::from_secs(5), op.complete()).await??;
+        assert_eq!(written, frame.len());
+        stdin.write_frame(b"tail").await?;
+        reader.await.unwrap()
+    }
 
     #[tokio::test]
     async fn cancels_pending_stdin_with_peer_still_open() -> io::Result<()> {
