@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use ica_ext_sdk::{
     DeleteMessage, HelloAck, HostClient, Image, JoinRequest, MessageCandidate, MessageUpdated,
-    NewMessage, PluginHandler, PluginManifest, SendMessage, Shutdown, Subscribe, async_trait, run,
+    NewMessage, PluginHandler, PluginManifest, SendMessage, SharedAction, SharedCommand,
+    SharedEntry, SharedReport, SharedResult, Shutdown, ShutdownReason, Subscribe, async_trait, run,
 };
 use serde_json::json;
 
@@ -31,6 +32,7 @@ pub async fn run_plugin(mode: String, directory: PathBuf) {
         version: "test".into(),
         subscribe: Subscribe {
             commands: vec!["/fixture ".into()],
+            system_messages: mode == "shared",
             message_candidates: mode == "extended",
             join_requests: mode == "extended",
             delete_messages: mode == "extended",
@@ -46,9 +48,58 @@ struct Fixture {
     directory: PathBuf,
 }
 
+async fn report_child(host: &HostClient, enabled: bool, result: Option<SharedResult>) {
+    host.shared_report(SharedReport {
+        entries: vec![SharedEntry {
+            id: "child".into(),
+            name: "共享测试".into(),
+            enabled,
+            state: if enabled { "active" } else { "stopped" }.into(),
+        }],
+        result,
+    })
+    .await
+    .expect("上报共享状态");
+}
+
 #[async_trait]
 impl PluginHandler for Fixture {
+    fn shared_ids(&self) -> Vec<String> {
+        if self.mode == "shared" {
+            vec!["child".into()]
+        } else {
+            vec![]
+        }
+    }
+
+    async fn on_shared_system(&self, host: HostClient, _message: NewMessage) {
+        emit(&host, "system").await;
+    }
+
+    async fn on_shared_command(&self, host: HostClient, cmd: SharedCommand) {
+        assert_eq!(cmd.id, "child");
+        if cmd.action == SharedAction::Reload {
+            // 不发回执，模拟管理操作在换代或关闭时仍未完成。
+            emit(&host, "pending").await;
+            return;
+        }
+        report_child(
+            &host,
+            cmd.action == SharedAction::Enable,
+            Some(SharedResult {
+                req_id: cmd.req_id,
+                ok: true,
+                changed: true,
+                error: None,
+            }),
+        )
+        .await;
+    }
+
     async fn on_ready(&self, host: HostClient, ack: HelloAck) {
+        if self.mode == "shared" {
+            report_child(&host, false, None).await;
+        }
         if self.mode == "extended" {
             assert!(!ack.host_version.is_empty());
             assert_eq!(ack.connection.generation, 1);
@@ -184,7 +235,13 @@ impl PluginHandler for Fixture {
         emit(&host, &format!("update:{}", update.msg_id)).await;
     }
 
-    async fn on_shutdown(&self, host: HostClient, _shutdown: Shutdown) {
+    async fn on_shutdown(&self, host: HostClient, shutdown: Shutdown) {
+        if self.mode == "shared" && shutdown.reason == ShutdownReason::Reload {
+            while !self.directory.join("release").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            report_child(&host, true, None).await;
+        }
         if self.mode == "tree" {
             std::future::pending::<()>().await;
         }

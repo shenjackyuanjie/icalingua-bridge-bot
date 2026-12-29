@@ -1,4 +1,5 @@
 //! 每个实例串行执行控制操作；事件派发只持有短时路由锁。
+mod shared;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +42,7 @@ struct State {
     enabled: bool,
     phase: ExtPluginState,
     active: Option<Arc<Running>>,
+    shared: shared::SharedState,
     name: Option<String>,
     version: Option<String>,
     last_error: Option<String>,
@@ -102,6 +104,7 @@ impl Instance {
             enabled: config.enabled,
             phase: ExtPluginState::Stopped,
             active: None,
+            shared: Default::default(),
             name: None,
             version: None,
             last_error: None,
@@ -128,16 +131,24 @@ impl Instance {
 
     fn is_closing(&self) -> bool { self.closing.load(Ordering::Acquire) }
 
-    pub(super) fn summary(&self) -> ExtPluginSummary {
+    pub(super) fn shared_ids(&self) -> &[String] { &self.config.shared_ids }
+
+    pub(super) fn enabled(&self) -> bool { self.state().enabled }
+
+    pub(super) fn append_summaries(&self, entries: &mut Vec<ExtPluginSummary>) {
         let state = self.state();
-        ExtPluginSummary {
+        let generation = state.active.as_ref().map(|active| active.candidate.generation);
+        entries.push(ExtPluginSummary {
             id: self.config.id.clone(),
             name: state.name.clone(),
             version: state.version.clone(),
             enabled: state.enabled,
             state: state.phase,
             last_error: state.last_error.clone(),
-            generation: state.active.as_ref().map(|active| active.candidate.generation),
+            generation,
+        });
+        for id in self.shared_ids() {
+            entries.push(state.shared.summary(id, state.phase, generation));
         }
     }
 
@@ -146,10 +157,18 @@ impl Instance {
         let Some(active) = state.active.as_ref() else {
             return;
         };
-        if !self.is_closing()
-            && subscribed(&active.subscribe, event, system_message)
-            && let Err(error) = active.stdin.try_send(event)
-        {
+        if self.is_closing() || !subscribed(&active.subscribe, event, system_message) {
+            return;
+        }
+        let event = match event {
+            HostToPlugin::NewMessage(message)
+                if system_message && !self.shared_ids().is_empty() =>
+            {
+                &HostToPlugin::SharedSystem(message.clone())
+            }
+            _ => event,
+        };
+        if let Err(error) = active.stdin.try_send(event) {
             tracing::debug!(plugin_id = %self.config.id, %error, "外部插件事件未能入队");
         }
     }
@@ -302,6 +321,9 @@ impl Instance {
             if hello.id != self.config.id {
                 return Err(ExtPluginError::new("插件 hello ID 与配置不匹配"));
             }
+            if !self.matches_shared_ids(hello.shared_ids.iter().map(String::as_str)) {
+                return Err(ExtPluginError::new("插件 hello 的 shared_ids 与配置不匹配"));
+            }
             let ack = self.services.hello_ack().await;
             process.stdin.send(&HostToPlugin::HelloAck(ack)).await.map_err(|error| {
                 ExtPluginError::new(format!("发送插件 hello_ack 失败：{error}"))
@@ -346,6 +368,7 @@ impl Instance {
             let mut state = self.state();
             state.name = Some(hello.name);
             state.version = Some(hello.version);
+            state.shared = Default::default();
             state.active = Some(running);
             state.phase = ExtPluginState::Active;
             state.last_error = diagnostic;
@@ -480,7 +503,7 @@ impl Instance {
             if !state.is_current(run) {
                 return;
             }
-            state.active.take().map(|active| active.candidate.clone())
+            state.take_route().map(|active| active.candidate.clone())
         };
         self.record_failure(&ExtPluginError::new(description), candidate);
     }
@@ -533,6 +556,7 @@ impl State {
     }
 
     fn take_route(&mut self) -> Option<Arc<Running>> {
+        self.shared = Default::default();
         let active = self.active.take();
         if active.is_some() {
             self.phase = ExtPluginState::Draining;

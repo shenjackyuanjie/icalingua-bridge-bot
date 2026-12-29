@@ -40,6 +40,7 @@ fn main() {
     let args: Vec<_> = first.into_iter().chain(args).collect();
     let names = [
         "prefix_action_and_self_reload",
+        "shared_control",
         "serial_rollback_from_shadow",
         "overlap_routes_new_events_and_drains_old_actions",
         "crash_backoff_and_circuit_breaker",
@@ -60,6 +61,7 @@ fn main() {
             timeout(Duration::from_secs(50), async {
                 match name {
                     "prefix_action_and_self_reload" => prefix_action_and_self_reload().await,
+                    "shared_control" => shared_control().await,
                     "serial_rollback_from_shadow" => serial_rollback_from_shadow().await,
                     "overlap_routes_new_events_and_drains_old_actions" => {
                         overlap_routes_new_events_and_drains_old_actions().await
@@ -348,6 +350,11 @@ impl FixtureHost {
         };
         let units = vec![ExtPluginConfig {
             id: PLUGIN_ID.into(),
+            shared_ids: if matches!(mode, "shared" | "shared-mismatch") {
+                vec!["child".into()]
+            } else {
+                vec![]
+            },
             enabled: mode != "self-reload",
             binary: source,
             args: vec![
@@ -482,6 +489,55 @@ async fn prefix_action_and_self_reload() {
     assert_eq!(fixture.host.summaries()[0].state, ExtPluginState::Stopped);
     assert!(fixture.host.contains(PLUGIN_ID));
     fixture.host.shutdown().await;
+}
+
+async fn shared_control() {
+    let mismatch = FixtureHost::new("shared-mismatch", ReloadMode::Serial).await;
+    assert_eq!(mismatch.host.summaries()[0].state, ExtPluginState::Failed);
+    assert!(mismatch.host.contains("child"));
+    assert!(mismatch.host.enable("child").await.is_err());
+    mismatch.host.shutdown().await;
+
+    let mut fixture = FixtureHost::new("shared", ReloadMode::Serial).await;
+    let host = fixture.host.clone();
+    let child = || host.summaries().into_iter().find(|entry| entry.id == "child").unwrap();
+    assert!(host.contains("child"));
+    host.dispatch_system_message(fixture_message("system", "/fixture ping"));
+    let pid = fixture.expect_message("system").await;
+    assert_eq!(child().state, ExtPluginState::Stopped);
+    host.enable("child").await.unwrap();
+    assert_eq!(child().state, ExtPluginState::Active);
+    host.disable("child").await.unwrap();
+    assert!(!child().enabled);
+    fixture.dispatch("/fixture ping");
+    assert_eq!(fixture.expect_message("pong").await, pid);
+
+    let pending =
+        |host: Arc<ExtPluginHost>| tokio::spawn(async move { host.reload("child").await });
+    let old = pending(host.clone());
+    assert_eq!(fixture.expect_message("pending").await, pid);
+    assert!(host.enable("child").await.is_err(), "管理忙时不能排队");
+    let root = host.clone();
+    let reload = tokio::spawn(async move { root.reload(PLUGIN_ID).await });
+    assert!(
+        timeout(Duration::from_secs(2), old).await.unwrap().unwrap().is_err(),
+        "旧代命令必须在切换路由时结束"
+    );
+    assert_eq!(child().state, ExtPluginState::Draining);
+    assert!(child().generation.is_none(), "旧代释放资源前不得启动新代");
+    fs::write(fixture.directory.path().join("release"), []).unwrap();
+    reload.await.unwrap().unwrap();
+    assert_eq!(fixture.expect_message("shutdown").await, pid);
+    wait_for(|| child().generation == Some(2) && child().state == ExtPluginState::Stopped).await;
+    assert!(!child().enabled, "旧代迟报不能覆盖新代状态");
+
+    let current = pending(host.clone());
+    assert_ne!(fixture.expect_message("pending").await, pid);
+    host.stop_accepting();
+    assert!(timeout(Duration::from_secs(2), current).await.unwrap().unwrap().is_err());
+    assert!(host.enable("child").await.is_err());
+    host.shutdown().await;
+    assert!(host.contains("child"));
 }
 
 async fn serial_rollback_from_shadow() {

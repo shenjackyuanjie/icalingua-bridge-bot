@@ -1,7 +1,8 @@
 //! 与聊天协议无关的内置命令解析、权限和命令执行。
 use crate::{
     VERSION,
-    host::{BotHost, PluginAction, PluginChange},
+    host::{BotHost, ExpectedAccount, PluginAction, PluginChange},
+    ica::connection::ConnectionState,
     version_for,
 };
 use std::{future::Future, sync::Arc};
@@ -87,6 +88,42 @@ pub(crate) fn parse(
     })
 }
 
+/// 管理命令只绑定收到消息时已就绪、且与宿主预期一致的 ICA 会话。
+#[derive(Clone, Copy)]
+pub(crate) struct IcaAdmin {
+    generation: u64,
+    account: i64,
+}
+
+impl IcaAdmin {
+    pub(crate) fn authorize<T: Clone>(
+        command: Option<Command>,
+        source: &ConnectionState<T>,
+        expected: &ExpectedAccount,
+        sender: i64,
+    ) -> (Option<Command>, Option<Self>) {
+        if !matches!(command, Some(Command::Manage(..) | Command::FetchRoom)) {
+            return (command, None);
+        }
+        let Some(account) = expected.ready(source).filter(|id| *id != sender) else {
+            return (None, None);
+        };
+        (
+            command,
+            Some(Self {
+                generation: source.generation,
+                account,
+            }),
+        )
+    }
+
+    pub(crate) fn matches<T: Clone>(&self, current: &ConnectionState<T>) -> bool {
+        current.ready()
+            && current.generation == self.generation
+            && current.account == Some(self.account)
+    }
+}
+
 pub(crate) enum Reply {
     Text(String),
     FetchRoom,
@@ -99,7 +136,23 @@ where
     F: FnOnce(Option<Reply>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let Some(command) = command.filter(|_| host.is_accepting()) else {
+    dispatch_bound(host, command, None, complete).await;
+}
+
+pub(crate) async fn dispatch_bound<F, Fut>(
+    host: &Arc<BotHost>,
+    command: Option<Command>,
+    binding: Option<IcaAdmin>,
+    complete: F,
+) where
+    F: FnOnce(Option<Reply>) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let active = move |host: &BotHost| {
+        host.is_accepting()
+            && binding.is_none_or(|session| session.matches(&host.ica_connection().current()))
+    };
+    let Some(command) = command.filter(|_| active(host)) else {
         complete(None).await;
         return;
     };
@@ -111,6 +164,10 @@ where
         let host = host.clone();
         host.context.runtime.clone().spawn(async move {
             let _permit = permit;
+            if !active(&host) {
+                complete(None).await;
+                return;
+            }
             let text = manage_reply(action, host.change_plugin(&id, action).await);
             complete(Some(Reply::Text(text))).await;
         });
@@ -198,6 +255,32 @@ mod tests {
         assert_eq!(parse("/bot-disable-123456-extra demo", ica, "123456", false, true), None);
         assert_eq!(parse(disable, ica, "123456", true, true), None);
         assert_eq!(parse(disable, Source::Ica { from_self: true }, "123456", false, true), None);
+    }
+
+    #[test]
+    fn ica_management_stays_bound_to_the_authorized_account_and_generation() {
+        let connection = crate::ica::connection::Connection::default();
+        let guard = connection.begin();
+        let expected = ExpectedAccount::new(Some(10001));
+        let authorize = |text| {
+            let command = parse(text, Source::Ica { from_self: false }, "test", false, true);
+            IcaAdmin::authorize(command, &connection.current(), &expected, 77)
+        };
+        let reload = "/bot-reload-test child";
+        connection.online_data(guard.generation, (), Some(10001), true);
+        let (command, session) = authorize(reload);
+        assert!(matches!(command, Some(Command::Manage(..))));
+        let session = session.unwrap();
+        assert!(session.matches(&connection.current()));
+        connection.online_data(guard.generation, (), Some(20002), true);
+        assert!(!session.matches(&connection.current()), "同代换号后不得执行或回复");
+        assert!(authorize(reload).0.is_none());
+        assert!(authorize("/bot-fetch").0.is_none());
+        assert_eq!(authorize("/bot-ls").0, Some(Command::List));
+        let next = connection.begin();
+        connection.online_data(next.generation, (), Some(10001), true);
+        assert!(!session.matches(&connection.current()), "重连后不得回复旧命令");
+        assert!(authorize("/bot-fetch").1.is_some());
     }
 
     #[test]

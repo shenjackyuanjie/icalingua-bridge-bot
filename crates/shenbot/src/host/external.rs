@@ -1,7 +1,7 @@
 //! 外部插件动作与既有 ICA 连接的适配；不持有 BotHost，避免形成引用环。
 
 use std::{
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -24,7 +24,7 @@ use crate::{
 };
 
 use super::{
-    PluginAction, PluginChange,
+    ExpectedAccount, PluginAction, PluginChange,
     plugin::{PluginKind, PluginSummary},
 };
 
@@ -39,8 +39,9 @@ impl ExternalBackend {
         context: &Arc<BotContext>,
         config: ExtConfig,
         units: Vec<ExtPluginConfig>,
+        expected_account: ExpectedAccount,
     ) -> anyhow::Result<Self> {
-        let services = Arc::new(IcaServices::new(context.clone()));
+        let services = Arc::new(IcaServices::new(context.clone(), expected_account));
         let core = Arc::new(ExtPluginHost::new(config, units, services.clone())?);
         Ok(Self {
             core,
@@ -86,19 +87,18 @@ impl ExternalBackend {
     }
 
     pub(super) async fn change(&self, id: &str, action: PluginAction) -> PluginChange {
-        let Some(plugin) = self.core.summaries().into_iter().find(|entry| entry.id == id) else {
+        if !self.core.contains(id) {
             return PluginChange::NotFound;
-        };
-        let result = match (action, plugin.enabled) {
-            (PluginAction::Enable, true) | (PluginAction::Disable, false) => {
-                return PluginChange::Unchanged;
-            }
-            (PluginAction::Enable, false) => self.core.enable(id).await,
-            (PluginAction::Disable, true) => self.core.disable(id).await,
-            (PluginAction::Reload, _) => self.core.reload(id).await,
-        };
-        match result {
-            Ok(()) => PluginChange::Changed,
+        }
+        if matches!(
+            (action, self.core.unit_enabled(id)),
+            (PluginAction::Enable, Some(true)) | (PluginAction::Disable, Some(false))
+        ) {
+            return PluginChange::Unchanged;
+        }
+        match self.core.change(id, action).await {
+            Ok(true) => PluginChange::Changed,
+            Ok(false) => PluginChange::Unchanged,
             Err(error) => PluginChange::Failed(error.into()),
         }
     }
@@ -114,7 +114,8 @@ impl ExternalBackend {
     }
 
     pub(super) fn dispatch_message_candidate(&self, candidate: MessageCandidate) {
-        if let Some(snapshot) = self.services.message_candidate(candidate) {
+        let current = self.services.connection().current();
+        if let Some(snapshot) = self.services.message_candidate(&current, candidate) {
             self.core.dispatch(HostToPlugin::MessageCandidate(snapshot));
         }
     }
@@ -171,22 +172,16 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct IcaServices {
     context: Arc<BotContext>,
-    expected_account: OnceLock<i64>,
+    expected_account: ExpectedAccount,
     // 不能在重连或换 QQ 后把上一连接的群名装入 hello_ack。
     rooms: RwLock<(u64, Vec<Room>)>,
 }
 
 impl IcaServices {
-    fn new(context: Arc<BotContext>) -> Self {
-        let account = OnceLock::new();
-        if let Some(id) =
-            context.config.ica.as_ref().map(|config| config.self_id).filter(|id| *id > 0)
-        {
-            let _ = account.set(id);
-        }
+    fn new(context: Arc<BotContext>, expected_account: ExpectedAccount) -> Self {
         Self {
             context,
-            expected_account: account,
+            expected_account,
             rooms: RwLock::default(),
         }
     }
@@ -242,8 +237,7 @@ impl IcaServices {
         &self,
         current: &crate::ica::connection::ConnectionState<Client>,
     ) -> Option<i64> {
-        let account = current.account.filter(|_| current.ready())?;
-        (account == *self.expected_account.get_or_init(|| account)).then_some(account)
+        self.expected_account.ready(current)
     }
 
     pub(super) fn update_rooms(
@@ -301,8 +295,9 @@ impl IcaServices {
         Some(self.message_snapshot(account, value))
     }
 
-    pub(super) fn message_candidate(
+    fn message_candidate<T: Clone>(
         &self,
+        current: &crate::ica::connection::ConnectionState<T>,
         candidate: MessageCandidate,
     ) -> Option<MessageCandidate> {
         let allowed = self
@@ -314,8 +309,10 @@ impl IcaServices {
         if !allowed {
             return None;
         }
-        let expected = *self.expected_account.get_or_init(|| candidate.account);
-        (candidate.account == expected).then_some(candidate)
+        // 候选来自过滤前的快照，不能用它抢先绑定尚未就绪的账号。
+        (current.generation == candidate.connection_generation
+            && self.expected_account.ready(current) == Some(candidate.account))
+        .then_some(candidate)
     }
 
     fn message_snapshot(&self, account: i64, value: &messages::NewMessage) -> NewMessage {
@@ -443,8 +440,12 @@ impl IcaServices {
         values: Vec<Value>,
     ) -> Result<Vec<NewMessage>, String> {
         let messages = client::bridge::decode_query_messages(values, room_id, true)?;
-        self.current_client(Some(generation))?;
-        self.connection().with_open_generation(generation, || {
+        {
+            let updates = self.connection().subscribe();
+            let current = updates.borrow();
+            if current.generation != generation || self.ready_account(&current) != Some(account) {
+                return Err("ICA 连接或账号已切换，丢弃查询结果".into());
+            }
             self.context.update_ica(|status| {
                 let mut rooms = std::collections::HashMap::<i64, Vec<messages::Message>>::new();
                 for message in &messages {
@@ -456,7 +457,7 @@ impl IcaServices {
                     status.store_loaded_messages(room, items, false);
                 }
             });
-        });
+        }
         Ok(messages.iter().map(|message| self.message_snapshot(account, message)).collect())
     }
 }
@@ -474,9 +475,9 @@ impl ExtHostServices for IcaServices {
             .unwrap_or(0);
         HelloAck {
             client_id: self.context.client_id().to_owned(),
-            self_id: self.expected_account.get().copied().or(current.account),
-            admin_list: self.admin_list().to_vec(),
             connection: self.state(&current),
+            self_id: self.expected_account.get(),
+            admin_list: self.admin_list().to_vec(),
             rooms: self.rooms(&current),
             host_version: crate::VERSION.to_owned(),
             version_str: self.context.version_str(),
@@ -803,12 +804,7 @@ impl ExtHostServices for IcaServices {
     ) -> Result<Vec<NewMessage>, String> {
         self.check_room(room_id)?;
         let (account, loaded) = self.context.read_ica(|state| {
-            let account = self
-                .expected_account
-                .get()
-                .copied()
-                .filter(|id| *id > 0)
-                .unwrap_or(state.online_status.qqid);
+            let account = self.expected_account.get().unwrap_or(state.online_status.qqid);
             (account, state.get_loaded_messages(room_id, limit))
         });
         Ok(loaded
@@ -960,7 +956,7 @@ mod tests {
             reqwest::Client::new(),
         )
         .unwrap();
-        IcaServices::new(context)
+        IcaServices::new(context, ExpectedAccount::new(Some(10001)))
     }
 
     #[tokio::test]
@@ -1062,7 +1058,7 @@ mod tests {
             .unwrap();
             state.store_loaded_messages(-42, vec![cached], false);
         });
-        let services = IcaServices::new(context);
+        let services = IcaServices::new(context, ExpectedAccount::new(Some(10001)));
 
         let ack = services.hello_ack().await;
         assert_eq!(ack.host_version, crate::VERSION);
@@ -1103,16 +1099,33 @@ mod tests {
             received_at: "2026-01-01T00:00:00Z".into(),
             unsupported: false,
         };
-        assert!(services.message_candidate(valid_candidate.clone()).is_some());
+        let mut current = crate::ica::connection::ConnectionState {
+            open: true,
+            generation: 2,
+            client: Some(()),
+            account: Some(10001),
+            online: true,
+        };
+        assert!(services.message_candidate(&current, valid_candidate.clone()).is_some());
         let wrong_room = MessageCandidate {
             room_id: -43,
             ..valid_candidate.clone()
         };
-        assert!(services.message_candidate(wrong_room).is_none());
+        assert!(services.message_candidate(&current, wrong_room).is_none());
         let wrong_account = MessageCandidate {
             account: 20002,
-            ..valid_candidate
+            ..valid_candidate.clone()
         };
-        assert!(services.message_candidate(wrong_account).is_none());
+        assert!(services.message_candidate(&current, wrong_account.clone()).is_none());
+
+        let unbound = IcaServices::new(services.context.clone(), ExpectedAccount::new(None));
+        current.online = false;
+        current.account = Some(wrong_account.account);
+        assert!(unbound.message_candidate(&current, wrong_account).is_none());
+        assert_eq!(unbound.hello_ack().await.self_id, None);
+        current.online = true;
+        current.account = Some(valid_candidate.account);
+        assert!(unbound.message_candidate(&current, valid_candidate).is_some());
+        assert_eq!(unbound.hello_ack().await.self_id, Some(10001));
     }
 }

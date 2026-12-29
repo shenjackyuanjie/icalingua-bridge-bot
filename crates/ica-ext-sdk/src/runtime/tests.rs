@@ -11,7 +11,7 @@ use tokio::{
 };
 
 use super::*;
-use crate::{ShutdownReason, write_frame};
+use crate::{SharedAction, SharedEntry, ShutdownReason, write_frame};
 
 struct Harness {
     stdin: WriteHalf<DuplexStream>,
@@ -73,8 +73,17 @@ impl Harness {
     }
 
     async fn handshake(&mut self) {
+        self.handshake_with_ids(&[]).await;
+    }
+
+    async fn handshake_with_ids(&mut self, expected: &[&str]) {
         let hello = self.recv().await;
         assert_eq!(hello["type"], "hello");
+        if expected.is_empty() {
+            assert!(hello.get("shared_ids").is_none());
+        } else {
+            assert_eq!(hello["shared_ids"], json!(expected));
+        }
         assert_eq!(hello["protocol_version"], 1);
         assert_eq!(hello["id"], "fixture");
         assert_eq!(hello["subscribe"]["commands"], json!(["/test"]));
@@ -88,8 +97,12 @@ impl Harness {
     }
 
     async fn message(&mut self, id: &str) {
+        self.message_frame("new_message", id).await;
+    }
+
+    async fn message_frame(&mut self, kind: &str, id: &str) {
         self.send(json!({
-            "type": "new_message", "room_id": -1, "msg_id": id, "sender_id": 1,
+            "type": kind, "room_id": -1, "msg_id": id, "sender_id": 1,
             "sender_name": "测试用户", "role": "admin", "content": "/test",
             "time_ms": 10, "is_from_self": false, "is_admin": true, "is_reply": false,
             "files": [], "future_message_field": "ignored"
@@ -124,6 +137,261 @@ async fn echo(host: &HostClient, to: Option<String>, text: String) {
     })
     .await
     .unwrap();
+}
+
+struct SharedHandler;
+
+#[async_trait::async_trait]
+impl PluginHandler for SharedHandler {
+    fn shared_ids(&self) -> Vec<String> {
+        vec!["a".into()]
+    }
+
+    async fn on_shared_command(&self, host: HostClient, cmd: SharedCommand) {
+        let enabled = cmd.action == SharedAction::Enable;
+        // 命令的完成依赖宿主回执，不能在读取循环内等待。
+        host.report_read(cmd.id.clone()).await.unwrap();
+        host.shared_report(SharedReport {
+            entries: vec![SharedEntry {
+                id: cmd.id,
+                name: "测试插件".into(),
+                enabled,
+                state: if enabled { "running" } else { "disabled" }.into(),
+            }],
+            result: Some(SharedResult {
+                req_id: cmd.req_id,
+                ok: true,
+                changed: true,
+                error: None,
+            }),
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn on_shared_system(&self, host: HostClient, message: NewMessage) {
+        echo(&host, Some(message.msg_id), "system".into()).await;
+    }
+
+    async fn on_connection_state(&self, host: HostClient, state: ConnectionState) {
+        host.report_read(if state.online { "online" } else { "offline" })
+            .await
+            .unwrap();
+    }
+
+    async fn on_rooms_updated(&self, host: HostClient, rooms: Vec<Room>) {
+        host.report_read(rooms[0].room_name.clone()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shared_commands_are_ordered_without_blocking_responses_or_system_events() {
+    let mut io = Harness::start(SharedHandler);
+    io.handshake_with_ids(&["a"]).await;
+    io.send(json!({"type":"shared_command", "id":"a", "action":"enable", "req_id":71}))
+        .await;
+    let first = io.recv().await;
+    assert_eq!(first["message_id"], "a");
+    io.send(json!({"type":"shared_command", "id":"a", "action":"disable", "req_id":72}))
+        .await;
+    // 正在执行和排队的命令各一条。第三条不能阻塞回执或在超时后误执行。
+    io.send(json!({"type":"shared_command", "id":"a", "action":"reload", "req_id":73}))
+        .await;
+    let busy = io.recv().await;
+    assert_eq!(busy["type"], "shared_report");
+    assert_eq!(busy["result"]["req_id"], 73);
+    assert_eq!(busy["result"]["ok"], false);
+    assert_eq!(busy["result"]["changed"], false);
+    io.message_frame("shared_system", "sys").await;
+    let system = io.recv().await;
+    assert_eq!(system["reply_to"], "sys");
+    io.reply(&system, Value::Null).await;
+    io.reply(&first, Value::Null).await;
+    let report = io.recv().await;
+    assert_eq!(report["type"], "shared_report");
+    assert_eq!(report["result"]["req_id"], 71);
+    assert_eq!(report["entries"][0]["enabled"], true);
+    let second = io.recv().await;
+    io.reply(&second, Value::Null).await;
+    let report = io.recv().await;
+    assert_eq!(report["result"]["req_id"], 72);
+    assert_eq!(report["entries"][0]["enabled"], false);
+    io.send(json!({"type":"shutdown", "reason":"host_exit", "grace_ms":1000}))
+        .await;
+    io.finish().await;
+}
+
+#[tokio::test]
+async fn shared_snapshots_stay_ordered_while_management_is_waiting() {
+    let mut io = Harness::start(SharedHandler);
+    io.handshake_with_ids(&["a"]).await;
+    io.send(json!({"type":"shared_command", "id":"a", "action":"reload", "req_id":1}))
+        .await;
+    let reload = io.recv().await;
+    let connection = |online| {
+        json!({
+            "type":"connection_state", "ready":true, "online":online, "account":11, "generation":5
+        })
+    };
+    io.send(connection(false)).await;
+    let offline = io.recv().await;
+    assert_eq!(offline["message_id"], "offline");
+    io.send(json!({"type":"rooms_updated", "rooms":[{"room_id":-1,"room_name":"rooms"}]}))
+        .await;
+    io.send(connection(true)).await;
+    // 业务帧作为读循环屏障。快照回调在等回执时，后续快照不能抢先运行。
+    io.message_frame("shared_system", "barrier").await;
+    let barrier = io.recv().await;
+    assert_eq!(barrier["reply_to"], "barrier");
+    io.reply(&barrier, Value::Null).await;
+    io.reply(&offline, Value::Null).await;
+    let rooms = io.recv().await;
+    assert_eq!(rooms["message_id"], "rooms");
+    io.reply(&rooms, Value::Null).await;
+    let online = io.recv().await;
+    assert_eq!(online["message_id"], "online");
+    io.reply(&online, Value::Null).await;
+    io.reply(&reload, Value::Null).await;
+    assert_eq!(io.recv().await["result"]["req_id"], 1);
+    io.send(json!({"type":"shutdown", "reason":"host_exit", "grace_ms":1000}))
+        .await;
+    io.finish().await;
+}
+
+#[tokio::test]
+async fn revoke_stops_clones_and_queued_requests_without_affecting_replacement() {
+    async fn start(mut request: Pin<&mut impl Future>) {
+        std::future::poll_fn(|cx| {
+            assert!(request.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    let (root, mut outbox) = HostClient::channel(1);
+    let old = root.scoped("a".into(), None);
+    let new = root.scoped("a".into(), None);
+    let clone = old.clone();
+    let mut waiting = std::pin::pin!(clone.report_read("sent"));
+    let mut replacement = std::pin::pin!(new.report_read("new"));
+    let mut queued = std::pin::pin!(old.report_read("queued"));
+    // 先送出旧代动作，再用新代动作占满唯一槽位。
+    start(waiting.as_mut()).await;
+    let sent: Value = serde_json::from_slice(&outbox.try_recv().unwrap()).unwrap();
+    start(replacement.as_mut()).await;
+    start(queued.as_mut()).await;
+    old.revoke();
+    timeout(Duration::from_secs(1), async {
+        assert!(matches!(waiting.await, Err(SdkError::Closed)));
+        assert!(matches!(queued.await, Err(SdkError::Closed)));
+        assert!(matches!(
+            clone.report_read("again").await,
+            Err(SdkError::Closed)
+        ));
+    })
+    .await
+    .unwrap();
+    let current: Value = serde_json::from_slice(&outbox.try_recv().unwrap()).unwrap();
+    assert_ne!(sent["req_id"], current["req_id"]);
+    for frame in [sent, current] {
+        root.respond(Response {
+            req_id: frame["req_id"].as_u64().unwrap(),
+            ok: true,
+            result: None,
+            error: None,
+        });
+    }
+    replacement.await.unwrap();
+    assert!(
+        !clone
+            .scoped("escape".into(), None)
+            .try_log(LogLevel::Info, "late")
+    );
+    assert!(root.try_log(LogLevel::Info, "still open"));
+}
+
+#[tokio::test]
+async fn scoped_timeouts_release_waiters_without_resending_or_closing_the_client() {
+    let (root, mut outbox) = HostClient::channel(2);
+    let mut child = root.scoped("a".into(), None);
+    let scope = Arc::get_mut(child.scope.as_mut().unwrap()).unwrap();
+    scope.queue_timeout = Duration::ZERO;
+    scope.response_timeout = Duration::ZERO;
+
+    // 堵住出站口：超时不能留下一个稍后仍会入队的动作。
+    root.info("full");
+    root.info("full");
+    timeout(Duration::from_secs(1), async {
+        assert!(matches!(
+            child.report_read("queued").await,
+            Err(SdkError::Closed)
+        ));
+        assert!(root.inner.pending.lock().unwrap().requests.is_empty());
+        outbox.try_recv().unwrap();
+        outbox.try_recv().unwrap();
+
+        // 管道仍开放，但入队后的回执丢失。只能警告结果未知，不能重发。
+        assert!(matches!(
+            child.report_read("sent").await,
+            Err(SdkError::Closed)
+        ));
+    })
+    .await
+    .unwrap();
+    assert!(root.inner.pending.lock().unwrap().requests.is_empty());
+    let sent: Value = serde_json::from_slice(&outbox.try_recv().unwrap()).unwrap();
+    let warning: Value = serde_json::from_slice(&outbox.try_recv().unwrap()).unwrap();
+    assert_eq!(sent["message_id"], "sent");
+    assert_eq!(warning["type"], "log");
+    assert_eq!(warning["level"], "warn");
+    assert!(outbox.is_empty());
+    assert!(child.try_log(LogLevel::Info, "still open"));
+}
+
+#[tokio::test]
+async fn scoped_reload_and_reports_cannot_target_the_root() {
+    let (root, mut outbox) = HostClient::channel(4);
+    let accepted = Arc::new(AtomicBool::new(true));
+    let state = accepted.clone();
+    let child = root.scoped(
+        "alpha".into(),
+        Some(Arc::new(move || state.swap(false, Ordering::SeqCst))),
+    );
+    let denied = root.scoped("beta".into(), None);
+    assert!(child.scoped_reload_allowed());
+    assert!(!denied.scoped_reload_allowed());
+    timeout(Duration::from_secs(1), async {
+        child.clone().request_reload(None).await.unwrap();
+        assert!(!accepted.load(Ordering::SeqCst));
+        assert!(matches!(
+            child.request_reload(None).await,
+            Err(SdkError::Rejected(_))
+        ));
+        assert!(matches!(
+            denied.request_reload(None).await,
+            Err(SdkError::Rejected(_))
+        ));
+        let forged = SharedReport {
+            entries: vec![],
+            result: None,
+        };
+        assert!(matches!(
+            child.shared_report(forged).await,
+            Err(SdkError::Rejected(_))
+        ));
+    })
+    .await
+    .unwrap();
+    child.info("ready");
+    let log: Value = serde_json::from_slice(&outbox.try_recv().unwrap()).unwrap();
+    assert_eq!(log["message"], "[alpha] ready");
+    child.revoke();
+    assert!(!child.scoped_reload_allowed());
+    assert!(matches!(
+        child.request_reload(None).await,
+        Err(SdkError::Closed)
+    ));
+    assert!(outbox.is_empty());
 }
 
 struct UpgradeHandler;

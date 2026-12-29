@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{Level, event, info, span};
 
-use crate::commands::{self, Reply, Source};
+use crate::commands::{self, IcaAdmin, Reply, Source};
 use crate::data_struct::ica::RoomId;
 use crate::data_struct::ica::all_rooms::JoinRequestRoom;
 use crate::data_struct::ica::messages::{MessageTrait, NewMessage};
@@ -73,6 +73,7 @@ pub async fn get_online_data(payload: Payload, client: Client, state: (Arc<BotHo
             value.get("uin").and_then(JsonValue::as_i64),
             value.get("online").and_then(JsonValue::as_bool).unwrap_or(false),
         );
+        host.expected_account.ready(&host.ica_connection().current());
         let online_data = OnlineData::new_from_json(value);
         event!(Level::DEBUG, online = online_data.online, "更新 Bridge 在线状态");
         host.context.update_ica(|status| {
@@ -87,6 +88,7 @@ pub async fn get_online_data(payload: Payload, client: Client, state: (Arc<BotHo
 pub async fn set_online(payload: Payload, client: Client, state: (Arc<BotHost>, u64)) {
     let (host, generation) = state;
     host.ica_connection().set_online(generation, true);
+    host.expected_account.ready(&host.ica_connection().current());
     host.context.update_ica(|status| status.qq_login = true);
     event!(Level::INFO, "Icalingua 已上线");
     bridge_event(&payload, &client, &host, "setOnline").await;
@@ -164,24 +166,30 @@ pub async fn add_message(payload: Payload, client: Client, state: (Arc<BotHost>,
         message.is_reply(),
         host.context.config.ica().admin_list.contains(&message.sender_id()),
     );
+    let (command, binding) =
+        IcaAdmin::authorize(command, &connection, &host.expected_account, message.sender_id());
     let worker = host.clone();
-    commands::dispatch(&host, command, move |reply| async move {
+    commands::dispatch_bound(&host, command, binding, move |reply| async move {
         let host = worker;
         if host.ica_connection().with_open_generation(generation, || ()).is_none() {
             return;
         }
+        let reply = reply.filter(|_| {
+            binding.is_none_or(|session| session.matches(&host.ica_connection().current()))
+        });
         match reply {
             Some(Reply::Text(text)) => {
                 send_message(&client, &message.reply_with(&text), &host.context).await;
             }
             Some(Reply::FetchRoom) => {
+                let session = binding.expect("ICA 拉取命令已经绑定管理会话");
                 if let Ok(permit) = host.fetch_slot.clone().try_acquire_owned() {
                     send_message(&client, &message.reply_with("正在更新当前群消息"), &host.context)
                         .await;
                     let (client, host, room) = (client.clone(), host.clone(), message.room_id);
                     tokio::spawn(async move {
                         let _permit = permit;
-                        fetch_messages(&client, room, &host, generation).await;
+                        fetch_messages(&client, room, &host, session).await;
                     });
                 } else {
                     send_message(
@@ -462,18 +470,18 @@ pub async fn database_upgrade_progress(payload: Payload, client: Client, host: A
 }
 
 /// 必须在 Socket.IO 回调外等待真实 ACK，否则读循环无法消费回包。
-async fn fetch_messages(client: &Client, room: RoomId, host: &BotHost, generation: u64) {
-    if !host.is_accepting()
-        || host.ica_connection().with_open_generation(generation, || ()).is_none()
-    {
+async fn fetch_messages(client: &Client, room: RoomId, host: &BotHost, session: IcaAdmin) {
+    if !host.is_accepting() || !session.matches(&host.ica_connection().current()) {
         return;
     }
     match bridge::fetch_messages(client, room, json!({}), Duration::from_secs(10)).await {
         Ok(values) => {
-            if let Some(batch) = host.ica_connection().with_open_generation(generation, || {
-                host.context
-                    .update_ica(|status| event_state::store_messages(status, room, &values))
-            }) {
+            let updates = host.ica_connection().subscribe();
+            let current = updates.borrow();
+            if session.matches(&current) {
+                let batch = host
+                    .context
+                    .update_ica(|status| event_state::store_messages(status, room, &values));
                 info!(
                     accepted = batch.accepted,
                     rejected = batch.rejected,

@@ -17,13 +17,35 @@ use plugin::{PluginKind, PluginRegistry, PluginSummary};
 use rust_socketio::asynchronous::Client;
 use serde_json::Value;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::Semaphore;
 
+/// 指定 self_id 时只认该账号，否则按本宿主首次就绪的账号绑定，跨重连保持。
+#[derive(Clone)]
+pub(crate) struct ExpectedAccount(Arc<OnceLock<i64>>);
+
+impl ExpectedAccount {
+    pub(crate) fn new(configured: Option<i64>) -> Self {
+        let account = OnceLock::new();
+        if let Some(id) = configured.filter(|id| *id > 0) {
+            let _ = account.set(id);
+        }
+        Self(Arc::new(account))
+    }
+
+    fn get(&self) -> Option<i64> { self.0.get().copied() }
+
+    pub(crate) fn ready<T: Clone>(&self, state: &ConnectionState<T>) -> Option<i64> {
+        let account = state.account.filter(|_| state.ready())?;
+        (account == *self.0.get_or_init(|| account)).then_some(account)
+    }
+}
+
 pub struct BotHost {
     pub context: Arc<BotContext>,
+    pub(crate) expected_account: ExpectedAccount,
     pub registry: Arc<PluginRegistry>,
     py: Option<Arc<PyPluginHost>>,
     ext: Option<ExternalBackend>,
@@ -32,12 +54,7 @@ pub struct BotHost {
     pub(crate) command_slots: Arc<Semaphore>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PluginAction {
-    Enable,
-    Disable,
-    Reload,
-}
+pub(crate) use ica_ext_sdk::SharedAction as PluginAction;
 
 #[derive(Debug)]
 pub(crate) enum PluginChange {
@@ -50,19 +67,21 @@ pub(crate) enum PluginChange {
 impl BotHost {
     pub fn new(context: Arc<BotContext>) -> anyhow::Result<Arc<Self>> {
         let registry = Arc::new(PluginRegistry::default());
+        let expected_account =
+            ExpectedAccount::new(context.config.ica.as_ref().map(|ica| ica.self_id));
         let ext = if context.config.check_ext() {
             // 与 Python 共用插件目录；即使禁用了 Python，也沿用显式设置的插件路径。
             let directory =
                 context.config.py.as_ref().map_or("./plugins", |py| py.plugin_path.as_str());
             let units = crate::config::load_units(std::path::Path::new(directory))?;
             let config = context.config.ext.clone().unwrap_or_default();
-            // 在 Python 首次扫描前保留 unit 的 ID，含未启用的插件。
-            for plugin in &units {
+            // 在 Python 首次扫描前保留 unit 以及子插件的 ID，含未启用的插件。
+            for id in units.iter().flat_map(crate::config::ExtPluginConfig::reserved_ids) {
                 registry
-                    .claim(&plugin.id, PluginKind::Ext)
-                    .map_err(|_| anyhow::anyhow!("外部插件 ID 重复：{}", plugin.id))?;
+                    .claim(id, PluginKind::Ext)
+                    .map_err(|_| anyhow::anyhow!("外部插件 ID 重复：{id}"))?;
             }
-            Some(ExternalBackend::new(&context, config, units)?)
+            Some(ExternalBackend::new(&context, config, units, expected_account.clone())?)
         } else {
             None
         };
@@ -72,6 +91,7 @@ impl BotHost {
             .then(|| PyPluginHost::new(context.clone(), registry.clone()));
         Ok(Arc::new(Self {
             context,
+            expected_account,
             registry,
             py,
             ext,

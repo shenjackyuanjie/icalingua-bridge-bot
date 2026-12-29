@@ -16,6 +16,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub enum HostToPlugin {
     HelloAck(HelloAck),
     NewMessage(NewMessage),
+    SharedCommand(SharedCommand),
+    SharedSystem(NewMessage),
     MessageCandidate(MessageCandidate),
     ConnectionState(ConnectionState),
     RoomsUpdated { rooms: Vec<Room> },
@@ -30,6 +32,7 @@ pub enum HostToPlugin {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PluginToHost {
     Hello(Hello),
+    SharedReport(SharedReport),
     SendMessage {
         req_id: u64,
         #[serde(flatten)]
@@ -167,6 +170,47 @@ pub enum PluginToHost {
     },
 }
 
+/// 宿主向共享单元内的一个插件发出的管理命令。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedCommand {
+    pub req_id: u64,
+    pub id: String,
+    pub action: SharedAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedAction {
+    Enable,
+    Disable,
+    Reload,
+}
+
+/// 共享单元的状态快照；响应命令时附带对应的执行结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedReport {
+    pub entries: Vec<SharedEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<SharedResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedEntry {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedResult {
+    pub req_id: u64,
+    pub ok: bool,
+    pub changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogLevel {
@@ -180,6 +224,9 @@ pub enum LogLevel {
 pub struct Hello {
     pub protocol_version: u32,
     pub id: String,
+    /// 共享单元声明的完整子插件 ID，宿主在 hello_ack 前与 unit 核对。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_ids: Vec<String>,
     pub name: String,
     pub version: String,
     pub subscribe: Subscribe,

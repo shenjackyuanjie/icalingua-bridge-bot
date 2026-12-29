@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::future::join_all;
-use ica_ext_sdk::{HostToPlugin, NewMessage};
+use ica_ext_sdk::{HostToPlugin, NewMessage, SharedAction};
 
 use crate::config::{ExtConfig, ExtPluginConfig};
 
@@ -58,6 +58,7 @@ pub struct ExtPluginSummary {
 
 pub struct ExtPluginHost {
     instances: BTreeMap<String, Arc<Instance>>,
+    shared: BTreeMap<String, Arc<Instance>>,
     closing: Arc<AtomicBool>,
 }
 
@@ -77,6 +78,7 @@ impl ExtPluginHost {
             })?);
         let closing = Arc::new(AtomicBool::new(false));
         let timeout = Duration::from_millis(config.handshake_timeout_ms);
+        let mut shared = BTreeMap::new();
         let instances = units
             .into_iter()
             .map(|plugin| {
@@ -90,16 +92,30 @@ impl ExtPluginHost {
                     services.clone(),
                     closing.clone(),
                 );
-                (id, Arc::new(instance))
+                let instance = Arc::new(instance);
+                for child in instance.shared_ids() {
+                    shared.insert(child.clone(), instance.clone());
+                }
+                (id, instance)
             })
             .collect();
-        Ok(Self { instances, closing })
+        Ok(Self {
+            instances,
+            shared,
+            closing,
+        })
     }
 
-    pub fn contains(&self, id: &str) -> bool { self.instances.contains_key(id) }
+    pub fn contains(&self, id: &str) -> bool {
+        self.instances.contains_key(id) || self.shared.contains_key(id)
+    }
 
     pub fn summaries(&self) -> Vec<ExtPluginSummary> {
-        self.instances.values().map(|instance| instance.summary()).collect()
+        let mut entries = Vec::with_capacity(self.instances.len() + self.shared.len());
+        for instance in self.instances.values() {
+            instance.append_summaries(&mut entries);
+        }
+        entries
     }
 
     /// 各实例独立启动；个别失败会留在摘要，且不妨碍其他实例。
@@ -108,23 +124,41 @@ impl ExtPluginHost {
     }
 
     pub async fn enable(&self, id: &str) -> Result<(), ExtPluginError> {
-        self.command(id, Command::Enable).await
+        self.change(id, SharedAction::Enable).await.map(|_| ())
     }
 
     pub async fn disable(&self, id: &str) -> Result<(), ExtPluginError> {
-        self.command(id, Command::Disable).await
+        self.change(id, SharedAction::Disable).await.map(|_| ())
     }
 
     pub async fn reload(&self, id: &str) -> Result<(), ExtPluginError> {
-        self.command(id, Command::Reload).await
+        self.change(id, SharedAction::Reload).await.map(|_| ())
     }
 
-    async fn command(&self, id: &str, command: Command) -> Result<(), ExtPluginError> {
+    /// 仅对独立进程做原有启停短路；子插件的变更由管理回执判定。
+    pub(crate) fn unit_enabled(&self, id: &str) -> Option<bool> {
+        self.instances.get(id).map(|instance| instance.enabled())
+    }
+
+    pub(crate) async fn change(
+        &self,
+        id: &str,
+        action: SharedAction,
+    ) -> Result<bool, ExtPluginError> {
+        if let Some(instance) = self.shared.get(id) {
+            return instance.shared_command(id, action).await;
+        }
+        let command = match action {
+            SharedAction::Enable => Command::Enable,
+            SharedAction::Disable => Command::Disable,
+            SharedAction::Reload => Command::Reload,
+        };
         self.instances
             .get(id)
             .ok_or_else(|| ExtPluginError::new(format!("未配置外部插件：{id}")))?
             .command(command)
-            .await
+            .await?;
+        Ok(true)
     }
 
     /// 投递 ICA 实时事件。握手、回执、停机控制不从此入口转发。
@@ -142,7 +176,12 @@ impl ExtPluginHost {
     }
 
     /// 停止派发新事件及接纳管理操作，保留在途动作与回执。
-    pub fn stop_accepting(&self) { self.closing.store(true, Ordering::Release); }
+    pub fn stop_accepting(&self) {
+        self.closing.store(true, Ordering::Release);
+        for instance in self.instances.values() {
+            instance.cancel_shared_commands();
+        }
+    }
 
     /// 先关闭新事件与控制操作入口，再并行排空所有插件。
     pub async fn shutdown(&self) {

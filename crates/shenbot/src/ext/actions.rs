@@ -344,8 +344,8 @@ impl ActionContext {
                     }
                 }
             }
-            PluginToHost::Hello(_) | PluginToHost::Log { .. } => {
-                unreachable!("hello 与单向日志由监管器直接处理")
+            PluginToHost::Hello(_) | PluginToHost::Log { .. } | PluginToHost::SharedReport(_) => {
+                unreachable!("hello、单向日志与共享状态由监管器直接处理")
             }
         }
     }

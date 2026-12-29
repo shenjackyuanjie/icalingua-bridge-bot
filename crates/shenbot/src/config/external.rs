@@ -39,6 +39,9 @@ impl Default for ExtConfig {
 pub struct ExtPluginConfig {
     #[serde(skip)]
     pub id: String,
+    /// 由该进程管理的子插件 ID；与 unit 和 Python 插件共用同一命名空间。
+    #[serde(default)]
+    pub shared_ids: Vec<String>,
     /// 是否在宿主启动时运行；禁用的 unit 仍占用自己的 ID。
     #[serde(default)]
     pub enabled: bool,
@@ -55,6 +58,12 @@ pub struct ExtPluginConfig {
     pub auto_restart: bool,
     #[serde(default)]
     pub allow_self_reload: bool,
+}
+
+impl ExtPluginConfig {
+    pub(crate) fn reserved_ids(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.id.as_str()).chain(self.shared_ids.iter().map(String::as_str))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -102,15 +111,21 @@ impl ExtConfig {
         );
         let mut ids = HashSet::new();
         for plugin in plugins {
+            for id in plugin.reserved_ids() {
+                anyhow::ensure!(
+                    (1..=64).contains(&id.len())
+                        && id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte)),
+                    "外部插件 ID 必须由 1 到 64 个 ASCII 字母、数字、下划线或连字符组成"
+                );
+                anyhow::ensure!(ids.insert(id), "外部插件 ID 重复：{id}");
+            }
             anyhow::ensure!(
-                (1..=64).contains(&plugin.id.len())
-                    && plugin
-                        .id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte)),
-                "外部插件 ID 必须由 1 到 64 个 ASCII 字母、数字、下划线或连字符组成"
+                plugin.shared_ids.is_empty() || plugin.reload_mode == ReloadMode::Serial,
+                "共享单元 {} 的 reload_mode 必须为 serial，避免两代同时占用端口或状态锁",
+                plugin.id
             );
-            anyhow::ensure!(ids.insert(&plugin.id), "外部插件 ID 重复：{}", plugin.id);
             anyhow::ensure!(
                 !plugin.binary.as_os_str().is_empty(),
                 "外部插件 {} 的 binary 不能为空",
@@ -155,7 +170,28 @@ fn read_unit(path: &Path) -> anyhow::Result<ExtPluginConfig> {
 
 #[cfg(test)]
 mod tests {
-    use crate::config::BotConfig;
+    use crate::config::{BotConfig, ExtConfig, ExtPluginConfig, ReloadMode};
+
+    #[test]
+    fn disabled_shared_unit_reserves_its_children_against_other_units() {
+        let mut root: ExtPluginConfig = toml::from_str(
+            r#"
+            binary = "fixture.exe"
+            shared_ids = ["child"]
+        "#,
+        )
+        .unwrap();
+        root.id = "root".into();
+        let config = ExtConfig::default();
+        config.validate(std::slice::from_ref(&root)).unwrap();
+        root.reload_mode = ReloadMode::Overlap;
+        assert!(config.validate(std::slice::from_ref(&root)).is_err());
+        root.reload_mode = ReloadMode::Serial;
+        let mut other = root.clone();
+        other.id = "child".into();
+        other.shared_ids.clear();
+        assert!(config.validate(&[root, other]).is_err());
+    }
 
     #[test]
     fn rejects_plugin_fields_in_the_host_settings() {

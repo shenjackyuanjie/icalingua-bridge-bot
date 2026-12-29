@@ -91,6 +91,11 @@ async fn observe(
                 Ok(Some(PluginToHost::Log { level, message })) => {
                     log_plugin_message(&context.plugin_id, generation, level, &message);
                 }
+                Ok(Some(PluginToHost::SharedReport(report))) => {
+                    if let Some(instance) = context.instance.upgrade() {
+                        instance.shared_report(&context.run, report);
+                    }
+                }
                 Ok(Some(action)) => pending.push(context.execute(action)),
                 Ok(None) => {
                     if let Some((description, _)) = exit.take() { return description; }

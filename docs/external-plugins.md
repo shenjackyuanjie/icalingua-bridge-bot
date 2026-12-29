@@ -18,6 +18,26 @@ enable_ext = true
 - 宿主启动时读取 unit；新增、删除或编辑后重启宿主生效。`/bot-reload-<client-id> <插件ID>` 只重载可执行文件，不重读 unit。`/bot-ls` 显示 `[ext]` 和状态，`/bot-help` 提供管理命令；启停命令只调整本次运行，不写回 unit。
 - 同时保留 `[ica]` 配置。多个宿主连接同一个 Bridge 时，可给测试实例配置 `[ica].allow_rooms`（群 ID 为负数），限制实时消息、内置命令和外部插件发送；隔离测试请关闭 Python，因为此项不限制 Python 插件主动调用 Bridge。
 
+## 共享原生插件（Windows 10+）
+
+原有独立进程保持兼容。启用共享宿主时，插件目录只安装一个 `shared.plugins.toml`。同一功能的独立 unit 必须移出扫描目录，禁用的 unit 也占用 ID。使用 `ica-plugin` 对应分支的构建脚本和 `docs/examples/shared.toml`，将 DLL、JSON 侧车、动态标准库、`shen_engine.dll`、`shen_host.dll` 与共享清单放在同一受信任目录。启动器仍由 Shenbot 监管，影子 exe 通过 `--config` 定位共享库。
+
+```toml
+enabled = true
+binary = 'D:\deploy\shen\plugin-host.exe'
+working_dir = 'D:\checkout\ica-plugin\native-plugins'
+args = ["--config", 'D:\deploy\shen\shared.toml']
+shared_ids = ["admin", "query", "codex", "image", "noticer", "namer", "ds_monitor"]
+reload_mode = "serial"
+auto_restart = true
+drain_timeout_ms = 330000
+```
+
+- `shared_ids` 必须与子清单全部 ID（含停用项）相同。声明 ID 全局占位，根 ID 仍为 `shared`。非空列表的根单元必须串行，避免两进程争用 HTTP 端口、数据库写入和监测锁。
+- 共享模式保留 `/bot-ls` 及管理员的 `/bot-enable-<client-id> <id>`、`/bot-disable-<client-id> <id>`、`/bot-reload-<client-id> <id>`。指定子 ID 操作单一实例；指定 shared 操作整组。重载根不重读主进程的 unit 声明，变更 ID 集合要重启 Bot。
+- `hello.shared_ids` 是可选字段。握手成功不代表子模块全部启动成功；以 `shared_report` 的全量状态为准。控制通过 `shared_command` 与请求编号配对，超时不代表没有执行；`shared_system` 与 `new_message` 分流。共享进程的业务动作仍通过原 SDK 动作校验与统一请求编号。
+- 只加载自己构建且信任的本机原生产物。组件出错可单独退场；原生致命崩溃影响整个共享进程，主连接由 Bot 保有。共享插件自己创建的常驻任务仍须管理，逻辑退场不强制卸载 DLL。
+
 ## 更新与停机
 
 宿主为每次启动/更新保存独立的可执行文件副本，更新时编译覆盖配置中指向的**源二进制**，不要手工替换运行副本。Windows 下宿主将子进程绑入 Job Object，关闭宿主会清理受管进程树；启动时安全清扫上次遗留的副本。
