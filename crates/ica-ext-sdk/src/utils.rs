@@ -12,6 +12,15 @@ use tokio::{process::Command, time::timeout};
 
 use crate::{HostClient, NewMessage, SdkError, SendMessage};
 
+/// 只由共享插件宿主在启动时登记，路径不来自聊天输入。
+static SHARED_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_shared_directory(path: &Path) -> Result<(), &'static str> {
+    SHARED_DIR
+        .set(path.to_owned())
+        .map_err(|_| "已登记共享插件目录")
+}
+
 /// 仅从插件代码提供的工作区构建同名二进制，不从消息读取路径、包名或 Git 参数。
 pub struct CargoUpgrade {
     /// 主命令（含前导斜线），例如 `/image`。
@@ -63,8 +72,21 @@ impl CargoUpgrade {
             }
         };
 
+        if host.is_scoped() && !host.scoped_reload_allowed() {
+            let _ = reply("共享插件未获自重载权限，未构建。".into()).await;
+            return true;
+        }
         // 多个插件进程共用源码与 target，拉取、编译和请求热切期间不能交叉执行。
-        let _lock = match self.lock_workspace() {
+        let work = CargoUpgrade {
+            command: self.command,
+            package: self.package,
+            workspace: if host.is_scoped() {
+                "."
+            } else {
+                self.workspace
+            },
+        };
+        let _lock = match work.lock_workspace() {
             Ok(lock) => lock,
             Err(reason) => {
                 let _ = reply(reason.into()).await;
@@ -77,7 +99,7 @@ impl CargoUpgrade {
             "从本地源码构建"
         };
         let _ = reply(format!("正在{action} {}，成功后请求热重载。", self.package)).await;
-        let result = match self.build(pull).await {
+        let result = match work.build(pull, host.is_scoped()).await {
             Err(reason) => reason,
             Ok(()) => match host
                 .request_reload(Some(format!("{} upgrade", self.command)))
@@ -116,7 +138,7 @@ impl CargoUpgrade {
         Ok(file)
     }
 
-    async fn build(&self, pull: bool) -> Result<(), &'static str> {
+    async fn build(&self, pull: bool, shared: bool) -> Result<(), &'static str> {
         if pull {
             self.run(
                 "git",
@@ -132,6 +154,33 @@ impl CargoUpgrade {
                 "Git 快进更新失败，请检查上游、网络或分支状态。未构建、未重载。",
             )
             .await?;
+        }
+        if shared {
+            let dir = SHARED_DIR
+                .get()
+                .and_then(|p| p.to_str())
+                .ok_or("共享发布目录未设置")?;
+            let id = self
+                .package
+                .strip_suffix("-ext")
+                .ok_or("不是受支持的共享插件")?;
+            return self
+                .run(
+                    "pwsh",
+                    &[
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-File",
+                        "build-shared.ps1",
+                        "-Only",
+                        id,
+                        "-OutputDir",
+                        dir,
+                    ],
+                    900,
+                    "共享 DLL 构建或兼容检查失败，未切换；引擎变化需停机整组发布。",
+                )
+                .await;
         }
         self.run(
             "cargo",

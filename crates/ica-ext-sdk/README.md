@@ -6,8 +6,16 @@ ica-bot 原生外部进程插件 SDK。运行 `cargo build -p ica-ext-sdk --exam
 
 - 实现 `PluginHandler`，并用 `run(manifest, handler).await` 启动；每个进程只运行一次。标准输出专用于 NDJSON；结构化日志可通过 `HostClient::{try_log, debug, info, warn, error}` 发送单向 `log` 帧交由宿主按对应级别原样记录（保留多行换行与 ANSI 转义符，单条上限 64 KiB），启动前与异常退路仍写入标准错误（宿主按行清洗）。
 - `on_ready` 接收握手快照（含 `host_version`、`version_str`、`ica_version`、`startup_time_ms`、`connection.generation` 与房间列表），可以发动作。它完成后才派发普通事件。事件回调可以并发，不能依赖回调的完成顺序。SDK 最多缓存或并发运行 32 个业务事件；满时丢弃新业务事件并在 stderr 提示一次，回执和停机指令照常处理。
-- `HostClient` 可以克隆；每个动作等待自己的回执。SDK 不自动超时或重发；本地取消等待、超时或 `SdkError::Closed` 都不能证明宿主没有执行。`SdkError::Rejected` 表示宿主明确返回失败回执。
+- `HostClient` 可以克隆；每个动作等待自己的回执。独立模式不自动超时或重发；本地取消等待、超时或 `SdkError::Closed` 都不能证明宿主没有执行。`SdkError::Rejected` 表示宿主明确返回失败回执。
 - 收到 `shutdown` 后不再派发新事件，立即与已开始的回调并行执行 `on_shutdown`。宽限期内双方继续交换动作与回执。若插件自行派生后台任务，应在 `on_shutdown` 里等待它们；SDK 等待已跟踪回调结束或宽限到期。
+
+## 可选：共享子插件
+
+`PluginHandler::shared_ids()` 默认空，仅共享宿主覆盖。宿主进程在 `on_ready` 为每次挂载创建 `HostClient::scoped`，通过 `startup_error` 判断初始化结果；`on_shared_command` 接收管理命令，根端使用 `shared_report` 回传全量快照和操作结果。系统消息使用 `on_shared_system`。子端拿不到根端权限。
+
+子实例 `revoke()` 后所有克隆同时失效，撤销未完成等待，不撤回已发动作。子端出站等位限制 30 秒、发送后等待回执限制 180 秒；超时按 Closed 处理，不自动重发。连接与房间快照按序分发；不要把业务事件与连接状态视为一个事务。
+
+共享的 `CargoUpgrade` 在统一工作目录执行 `pwsh -NoProfile -NonInteractive -File build-shared.ps1 -Only <固定单元> -OutputDir <部署目录>`，由子单元的 `allow_self_reload` 控制，正常路径不会重启整个进程。普通独立进程的升级仍按下文处理。
 
 ## 可选：管理员构建并热重载
 
