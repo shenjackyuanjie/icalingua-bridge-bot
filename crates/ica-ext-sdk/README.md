@@ -17,6 +17,47 @@ ica-bot 原生外部进程插件 SDK。运行 `cargo build -p ica-ext-sdk --exam
 - 一次挂载一个 `HostClient::scoped`。`host.spawn(future)?` 注册可直接取消的循环或定时任务，退出时先停止接纳并取消、等待，再调用 `on_shutdown`；不要用它承载必须提交的事务。显式 `revoke()` 立即关闭全部克隆的动作权限并请求取消，不等待任务结束。裸 `tokio::spawn` 不受此管理。
 - 子端等位限制 30 秒、发送后等待回执限制 180 秒。撤销不撤回已发动作，超时按 Closed 处理，不自动重发。连接和房间快照按序合并，不能与业务事件视为同一事务。
 
+## 命令注册与进程内服务
+
+命令表由插件自己持有，独立 stdio 和共享宿主共用，不改变 ext v1。将 `ROUTES.commands()` 赋给 `Subscribe.commands`；前缀订阅只用于初筛，实际派发必须使用 `resolve`。
+
+```rust
+use ica_ext_sdk::commands::{Command, CommandRegistry};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Route { Help, Search }
+const ROUTES: CommandRegistry<Route> = CommandRegistry::new(&[
+    Command::new("/demo", Route::Help),
+    Command::new("/demo search", Route::Search).aliases(&["/find"]),
+]);
+let hit = ROUTES.resolve("/find  A B").unwrap();
+assert_eq!(hit.action, Route::Search);
+assert_eq!((hit.name, hit.matched, hit.rest), ("/demo search", "/find", "  A B"));
+```
+
+从首字符起匹配完整命令词，词间允许空白，最长路径优先，同长取先注册者。参数、引用策略、白名单和权限仍由插件检查；不要把命中根命令当成子命令参数合法。`rest` 保留末词之后的原始文本，换行敏感命令应自行限制首行。不同插件之间不抢占命令。
+
+共享实例在 `on_ready` 成功后通过 `PluginHandler::register_services` 导出类型；消费方按需查询，无启动顺序要求。类型必须由两端依赖的同一公共 crate 提供。
+
+```rust
+use ica_ext_sdk::{HostClient, PluginHandler, Services};
+struct Counter(pub u64); // 实际使用时放在共享契约包。
+struct Provider;
+impl PluginHandler for Provider {
+    fn register_services(&self, exports: &mut Services) -> Result<(), &'static str> {
+        exports.provide(Counter(1))
+    }
+}
+fn sample(host: &HostClient) -> Option<u64> {
+    Some(host.service::<Counter>("provider")?.0)
+}
+```
+
+- 每个提供者每种类型只能注册一次，重复时 `provide` 返回错误，用 `?` 使候选初始化失败。多个插件可以提供同一类型，`host.services::<T>()` 按清单顺序返回 `(插件 ID, Arc<T>)`。
+- 服务与路由在同一时刻发布，停用或撤销后新查询不再发现旧服务。并行热切失败不替换旧服务；串行排空期间可能暂时没有服务，回退通过旧工厂重新构造。
+- `Arc` 是本次查找的快照，不要跨事件缓存或依靠撤销强制收回已有引用。实现需自行保护敏感操作，服务不是权限边界。不要在回调中阻塞运行时，也不要把配置、凭据、HostClient 或整套插件对象作为公共服务暴露。
+- 仅在同一可信共享宿主内发现服务。独立进程返回 `None` 或空列表，不发生隐式 RPC。Rust 接口已改变，旧共享宿主和业务库必须在新目录整组重建。
+
 ## 可选：管理员构建并热重载
 
 SDK 不再调用 Cargo、Git 或选择部署目录。插件市场的 `ext-common` 提供命令鉴权与回复，`shenctl` 库负责互斥、预检和构建。共享部署调用受信目录的 `shenctl[.exe] build <固定单元> --output-dir <目录>`，不查询 PATH。缺少工具或未开启共享子单元自重载时拒绝更新。
