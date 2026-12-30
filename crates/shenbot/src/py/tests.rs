@@ -194,10 +194,12 @@ fn scenario(name: &str) {
             registry.release("fixture", Ext);
             fixture.runtime.block_on(storage::scan_plugins(&fixture.host)).unwrap();
             assert_eq!(registry.owner("fixture"), Some(Py));
-            fixture
+            let change = fixture
                 .runtime
-                .block_on(storage::set_plugin_status(&fixture.host, "fixture", false))
-                .unwrap();
+                .block_on(fixture.bot.change_plugin("fixture", crate::host::PluginAction::Disable));
+            assert!(matches!(change, crate::host::PluginChange::Changed));
+            let entries = fixture.runtime.block_on(fixture.bot.plugins());
+            assert!(matches!(entries.as_slice(), [plugin] if plugin.kind == Py && !plugin.enabled));
             assert_eq!(registry.claim("fixture", Ext), Err(Py), "停用不能抢占原 ID");
             fixture.close();
             assert_eq!(registry.owner("fixture"), None);

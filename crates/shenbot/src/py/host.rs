@@ -9,7 +9,10 @@ use super::{
 use crate::{
     context::BotContext,
     data_struct::ica::messages::NewMessage,
-    host::plugin::{PluginKind, PluginRegistry, PluginSummary},
+    host::plugin::{
+        PluginAction, PluginBackend, PluginChange, PluginKind, PluginRegistry, PluginSummary,
+        already_applied,
+    },
 };
 use ica_ext_sdk::MessageCandidate;
 use pyo3::{Py, PyAny};
@@ -41,6 +44,42 @@ pub struct PluginHost {
     scan_stop: watch::Sender<bool>,
     scanner: Mutex<Option<JoinHandle<()>>>,
 }
+
+#[ica_ext_sdk::async_trait]
+impl PluginBackend for Arc<PluginHost> {
+    fn kind(&self) -> PluginKind { PluginKind::Py }
+
+    async fn append_plugins(&self, plugins: &mut Vec<PluginSummary>) {
+        let storage = self.storage.lock().await;
+        plugins.extend(storage.storage.values().map(|p| PluginSummary {
+            id: p.id().to_owned(),
+            name: p.name().to_owned(),
+            kind: self.kind(),
+            enabled: p.is_enable(),
+            state: None,
+        }));
+    }
+
+    async fn change(&self, id: &str, action: PluginAction) -> PluginChange {
+        let Some(enabled) = self.storage.lock().await.get_status(id) else {
+            return PluginChange::NotFound;
+        };
+        if already_applied(action, enabled) {
+            return PluginChange::Unchanged;
+        }
+        let result = match action {
+            PluginAction::Reload => storage::reload_plugin(self, id).await,
+            PluginAction::Enable | PluginAction::Disable => {
+                storage::set_plugin_status(self, id, action == PluginAction::Enable).await
+            }
+        };
+        match result {
+            Ok(()) => PluginChange::Changed,
+            Err(error) => PluginChange::Failed(error.into()),
+        }
+    }
+}
+
 impl PluginHost {
     pub fn new(context: Arc<BotContext>, registry: Arc<PluginRegistry>) -> Arc<Self> {
         let config = context.config.py.clone().unwrap_or_default();
@@ -60,37 +99,6 @@ impl PluginHost {
             scan_stop,
             scanner: Mutex::new(None),
         })
-    }
-    pub async fn plugins(&self) -> Vec<PluginSummary> {
-        self.storage
-            .lock()
-            .await
-            .storage
-            .values()
-            .map(|p| PluginSummary {
-                id: p.id().to_owned(),
-                name: p.name().to_owned(),
-                kind: PluginKind::Py,
-                enabled: p.is_enable(),
-                state: None,
-            })
-            .collect()
-    }
-
-    pub async fn plugin_status(&self, id: &str) -> Option<bool> {
-        self.storage.lock().await.get_status(id)
-    }
-
-    pub async fn set_plugin_enabled(
-        self: &Arc<Self>,
-        id: &str,
-        enabled: bool,
-    ) -> anyhow::Result<()> {
-        Ok(storage::set_plugin_status(self, id, enabled).await?)
-    }
-
-    pub async fn reload_plugin(self: &Arc<Self>, id: &str) -> anyhow::Result<()> {
-        Ok(storage::reload_plugin(self, id).await?)
     }
 
     pub async fn dispatch_ica_candidate_snapshot(self: &Arc<Self>, candidate: &MessageCandidate) {

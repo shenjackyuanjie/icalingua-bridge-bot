@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 
 use crate::{
-    config::{ExtConfig, ExtPluginConfig},
+    config::ExtPluginConfig,
     context::BotContext,
     data_struct::ica::{all_rooms, files, group_members, messages},
     ext::{ExtHostServices, ExtPluginHost, ExtPluginState},
@@ -25,7 +25,7 @@ use crate::{
 
 use super::{
     ExpectedAccount, PluginAction, PluginChange,
-    plugin::{PluginKind, PluginSummary},
+    plugin::{PluginBackend, PluginKind, PluginRegistry, PluginSummary, already_applied},
 };
 
 pub(super) struct ExternalBackend {
@@ -34,13 +34,63 @@ pub(super) struct ExternalBackend {
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+#[async_trait]
+impl PluginBackend for ExternalBackend {
+    fn kind(&self) -> PluginKind { PluginKind::Ext }
+
+    async fn append_plugins(&self, plugins: &mut Vec<PluginSummary>) {
+        plugins.extend(self.core.summaries().into_iter().map(|entry| PluginSummary {
+            name: entry.name.unwrap_or_else(|| entry.id.clone()),
+            id: entry.id,
+            kind: self.kind(),
+            enabled: entry.enabled,
+            state: Some(match entry.state {
+                ExtPluginState::Stopped => "停止",
+                ExtPluginState::Starting => "启动中",
+                ExtPluginState::Active => "活动",
+                ExtPluginState::Draining => "排空中",
+                ExtPluginState::Backoff => "等待重启",
+                ExtPluginState::Failed => "失败",
+            }),
+        }));
+    }
+
+    async fn change(&self, id: &str, action: PluginAction) -> PluginChange {
+        if !self.core.contains(id) {
+            return PluginChange::NotFound;
+        }
+        if self
+            .core
+            .unit_enabled(id)
+            .is_some_and(|enabled| already_applied(action, enabled))
+        {
+            return PluginChange::Unchanged;
+        }
+        match self.core.change(id, action).await {
+            Ok(true) => PluginChange::Changed,
+            Ok(false) => PluginChange::Unchanged,
+            Err(error) => PluginChange::Failed(error.into()),
+        }
+    }
+}
+
 impl ExternalBackend {
     pub(super) fn new(
         context: &Arc<BotContext>,
-        config: ExtConfig,
-        units: Vec<ExtPluginConfig>,
+        registry: &PluginRegistry,
         expected_account: ExpectedAccount,
     ) -> anyhow::Result<Self> {
+        // 与 Python 共用插件目录；即使禁用了 Python，也沿用显式设置的插件路径。
+        let directory =
+            context.config.py.as_ref().map_or("./plugins", |py| py.plugin_path.as_str());
+        let units = crate::config::load_units(std::path::Path::new(directory))?;
+        let config = context.config.ext.clone().unwrap_or_default();
+        // 在 Python 首次扫描前保留 unit 以及子插件的 ID，含未启用的插件。
+        for id in units.iter().flat_map(ExtPluginConfig::reserved_ids) {
+            registry
+                .claim(id, PluginKind::Ext)
+                .map_err(|_| anyhow::anyhow!("外部插件 ID 重复：{id}"))?;
+        }
         let services = Arc::new(IcaServices::new(context.clone(), expected_account));
         let core = Arc::new(ExtPluginHost::new(config, units, services.clone())?);
         Ok(Self {
@@ -67,40 +117,6 @@ impl ExternalBackend {
             let _ = watcher.await;
         }
         self.core.shutdown().await;
-    }
-
-    pub(super) fn summaries(&self) -> impl Iterator<Item = PluginSummary> {
-        self.core.summaries().into_iter().map(|entry| PluginSummary {
-            name: entry.name.unwrap_or_else(|| entry.id.clone()),
-            id: entry.id,
-            kind: PluginKind::Ext,
-            enabled: entry.enabled,
-            state: Some(match entry.state {
-                ExtPluginState::Stopped => "停止",
-                ExtPluginState::Starting => "启动中",
-                ExtPluginState::Active => "活动",
-                ExtPluginState::Draining => "排空中",
-                ExtPluginState::Backoff => "等待重启",
-                ExtPluginState::Failed => "失败",
-            }),
-        })
-    }
-
-    pub(super) async fn change(&self, id: &str, action: PluginAction) -> PluginChange {
-        if !self.core.contains(id) {
-            return PluginChange::NotFound;
-        }
-        if matches!(
-            (action, self.core.unit_enabled(id)),
-            (PluginAction::Enable, Some(true)) | (PluginAction::Disable, Some(false))
-        ) {
-            return PluginChange::Unchanged;
-        }
-        match self.core.change(id, action).await {
-            Ok(true) => PluginChange::Changed,
-            Ok(false) => PluginChange::Unchanged,
-            Err(error) => PluginChange::Failed(error.into()),
-        }
     }
 
     pub(super) fn dispatch_message(&self, generation: u64, message: &messages::NewMessage) {

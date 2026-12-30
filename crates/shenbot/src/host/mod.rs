@@ -13,7 +13,8 @@ use crate::{
     py::{self, host::PluginHost as PyPluginHost},
 };
 use external::ExternalBackend;
-use plugin::{PluginKind, PluginRegistry, PluginSummary};
+pub(crate) use plugin::{PluginAction, PluginChange};
+use plugin::{PluginBackend, PluginRegistry, PluginSummary};
 use rust_socketio::asynchronous::Client;
 use serde_json::Value;
 use std::sync::{
@@ -54,34 +55,13 @@ pub struct BotHost {
     pub(crate) command_slots: Arc<Semaphore>,
 }
 
-pub(crate) use ica_ext_sdk::SharedAction as PluginAction;
-
-#[derive(Debug)]
-pub(crate) enum PluginChange {
-    NotFound,
-    Unchanged,
-    Changed,
-    Failed(anyhow::Error),
-}
-
 impl BotHost {
     pub fn new(context: Arc<BotContext>) -> anyhow::Result<Arc<Self>> {
         let registry = Arc::new(PluginRegistry::default());
         let expected_account =
             ExpectedAccount::new(context.config.ica.as_ref().map(|ica| ica.self_id));
         let ext = if context.config.check_ext() {
-            // 与 Python 共用插件目录；即使禁用了 Python，也沿用显式设置的插件路径。
-            let directory =
-                context.config.py.as_ref().map_or("./plugins", |py| py.plugin_path.as_str());
-            let units = crate::config::load_units(std::path::Path::new(directory))?;
-            let config = context.config.ext.clone().unwrap_or_default();
-            // 在 Python 首次扫描前保留 unit 以及子插件的 ID，含未启用的插件。
-            for id in units.iter().flat_map(crate::config::ExtPluginConfig::reserved_ids) {
-                registry
-                    .claim(id, PluginKind::Ext)
-                    .map_err(|_| anyhow::anyhow!("外部插件 ID 重复：{id}"))?;
-            }
-            Some(ExternalBackend::new(&context, config, units, expected_account.clone())?)
+            Some(ExternalBackend::new(&context, &registry, expected_account.clone())?)
         } else {
             None
         };
@@ -151,14 +131,19 @@ impl BotHost {
         self.py.as_ref().map(|_| py::runtime_version())
     }
 
+    fn backends(&self) -> impl Iterator<Item = &dyn PluginBackend> {
+        [
+            self.py.as_ref().map(|py| py as &dyn PluginBackend),
+            self.ext.as_ref().map(|ext| ext as &dyn PluginBackend),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     pub async fn plugins(&self) -> Vec<PluginSummary> {
-        let mut plugins = if let Some(py) = &self.py {
-            py.plugins().await
-        } else {
-            Vec::new()
-        };
-        if let Some(ext) = &self.ext {
-            plugins.extend(ext.summaries());
+        let mut plugins = Vec::new();
+        for backend in self.backends() {
+            backend.append_plugins(&mut plugins).await;
         }
         plugins.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         plugins
@@ -168,33 +153,12 @@ impl BotHost {
         if !self.is_accepting() {
             return PluginChange::Failed(anyhow::anyhow!("插件服务正在关闭"));
         }
-        match self.registry.owner(id) {
-            Some(PluginKind::Py) => (),
-            Some(PluginKind::Ext) => {
-                return match &self.ext {
-                    Some(ext) => ext.change(id, action).await,
-                    None => PluginChange::NotFound,
-                };
-            }
-            None => return PluginChange::NotFound,
-        }
-        let Some(py) = &self.py else {
+        let Some(owner) = self.registry.owner(id) else {
             return PluginChange::NotFound;
         };
-        let Some(enabled) = py.plugin_status(id).await else {
-            return PluginChange::NotFound;
-        };
-        let result = match (action, enabled) {
-            (PluginAction::Enable, true) | (PluginAction::Disable, false) => {
-                return PluginChange::Unchanged;
-            }
-            (PluginAction::Enable, false) => py.set_plugin_enabled(id, true).await,
-            (PluginAction::Disable, true) => py.set_plugin_enabled(id, false).await,
-            (PluginAction::Reload, _) => py.reload_plugin(id).await,
-        };
-        match result {
-            Ok(()) => PluginChange::Changed,
-            Err(error) => PluginChange::Failed(error),
+        match self.backends().find(|backend| backend.kind() == owner) {
+            Some(backend) => backend.change(id, action).await,
+            None => PluginChange::NotFound,
         }
     }
 

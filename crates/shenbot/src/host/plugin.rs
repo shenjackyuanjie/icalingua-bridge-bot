@@ -25,6 +25,29 @@ pub struct PluginSummary {
     pub state: Option<&'static str>,
 }
 
+pub(crate) use ica_ext_sdk::SharedAction as PluginAction;
+
+#[derive(Debug)]
+pub(crate) enum PluginChange {
+    NotFound,
+    Unchanged,
+    Changed,
+    Failed(anyhow::Error),
+}
+
+/// 管理接口只处理逻辑插件；事件投递和宿主生命周期仍由具体后端负责。
+#[ica_ext_sdk::async_trait]
+pub(crate) trait PluginBackend: Sync {
+    fn kind(&self) -> PluginKind;
+    async fn append_plugins(&self, plugins: &mut Vec<PluginSummary>);
+    async fn change(&self, id: &str, action: PluginAction) -> PluginChange;
+}
+
+/// 仅在后端掌握权威状态时短路；共享子插件以管理回执为准。
+pub(crate) fn already_applied(action: PluginAction, enabled: bool) -> bool {
+    matches!((action, enabled), (PluginAction::Enable, true) | (PluginAction::Disable, false))
+}
+
 #[derive(Debug, Default)]
 pub struct PluginRegistry {
     owners: Mutex<HashMap<String, PluginKind>>,
