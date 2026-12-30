@@ -15,7 +15,7 @@ ica-bot 原生外部进程插件 SDK。运行 `cargo build -p ica-ext-sdk --exam
 
 子实例 `revoke()` 后所有克隆同时失效，撤销未完成等待，不撤回已发动作。子端出站等位限制 30 秒、发送后等待回执限制 180 秒；超时按 Closed 处理，不自动重发。连接与房间快照按序分发；不要把业务事件与连接状态视为一个事务。
 
-共享的 `CargoUpgrade` 在统一工作目录执行 `pwsh -NoProfile -NonInteractive -File build-shared.ps1 -Only <固定单元> -OutputDir <部署目录>`，由子单元的 `allow_self_reload` 控制，正常路径不会重启整个进程。普通独立进程的升级仍按下文处理。
+共享的 `CargoUpgrade` 在 `native-plugins` 工作目录调用清单所在发布目录中的 `shenctl[.exe] build <固定单元> --output-dir <部署目录>`，由子单元的 `allow_self_reload` 控制。只使用绝对路径，不从 PATH 查找该工具；缺失时在拉取源码前拒绝。正常路径不会重启整个进程。独立进程仍按下文处理。
 
 ## 可选：管理员构建并热重载
 

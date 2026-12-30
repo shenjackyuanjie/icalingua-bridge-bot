@@ -16,6 +16,9 @@ use crate::{HostClient, NewMessage, SdkError, SendMessage};
 static SHARED_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 pub fn set_shared_directory(path: &Path) -> Result<(), &'static str> {
+    if !path.is_absolute() {
+        return Err("共享发布目录必须是绝对路径");
+    }
     SHARED_DIR
         .set(path.to_owned())
         .map_err(|_| "已登记共享插件目录")
@@ -139,52 +142,25 @@ impl CargoUpgrade {
     }
 
     async fn build(&self, pull: bool, shared: bool) -> Result<(), &'static str> {
-        if pull {
-            self.run(
-                "git",
-                &["diff", "--quiet", "HEAD", "--"],
-                30,
-                "有未提交的改动或 Git 检查失败，未拉取也未重载。",
-            )
-            .await?;
-            self.run(
-                "git",
-                &["pull", "--ff-only", "--no-rebase"],
-                120,
-                "Git 快进更新失败，请检查上游、网络或分支状态。未构建、未重载。",
-            )
-            .await?;
-        }
-        if shared {
-            let dir = SHARED_DIR
-                .get()
-                .and_then(|p| p.to_str())
-                .ok_or("共享发布目录未设置")?;
+        let (mut command, failed) = if shared {
+            let dir = SHARED_DIR.get().ok_or("共享发布目录未设置")?;
             let id = self
                 .package
                 .strip_suffix("-ext")
                 .ok_or("不是受支持的共享插件")?;
-            return self
-                .run(
-                    "pwsh",
-                    &[
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-File",
-                        "build-shared.ps1",
-                        "-Only",
-                        id,
-                        "-OutputDir",
-                        dir,
-                    ],
-                    900,
-                    "共享 DLL 构建或兼容检查失败，未切换；引擎变化需停机整组发布。",
-                )
-                .await;
-        }
-        self.run(
-            "cargo",
-            &[
+            let tool = dir.join(format!("shenctl{}", std::env::consts::EXE_SUFFIX));
+            if !tool.is_file() {
+                return Err("共享发布目录缺少 shenctl，请先发布构建工具。未构建、未重载。");
+            }
+            let mut command = Command::new(tool);
+            command.args(["build", id, "--output-dir"]).arg(dir);
+            (
+                command,
+                "共享插件构建或兼容检查失败，未切换；引擎变化需停机整组发布。",
+            )
+        } else {
+            let mut command = Command::new("cargo");
+            command.args([
                 "build",
                 "--release",
                 "--locked",
@@ -196,24 +172,37 @@ impl CargoUpgrade {
                 self.package,
                 "--bin",
                 self.package,
-            ],
-            900,
-            "构建失败，未请求重载。请在工作区手动构建检查。上次运行版本不变。",
-        )
-        .await
+            ]);
+            (
+                command,
+                "构建失败，未请求重载。请在工作区手动构建检查。上次运行版本不变。",
+            )
+        };
+        if pull {
+            self.run(
+                Command::new("git").args(["diff", "--quiet", "HEAD", "--"]),
+                30,
+                "有未提交的改动或 Git 检查失败，未拉取也未重载。",
+            )
+            .await?;
+            self.run(
+                Command::new("git").args(["pull", "--ff-only", "--no-rebase"]),
+                120,
+                "Git 快进更新失败，请检查上游、网络或分支状态。未构建、未重载。",
+            )
+            .await?;
+        }
+        self.run(&mut command, 900, failed).await
     }
 
     async fn run(
         &self,
-        program: &str,
-        args: &[&str],
+        command: &mut Command,
         secs: u64,
         failed: &'static str,
     ) -> Result<(), &'static str> {
-        let mut command = Command::new(program);
         command
             .current_dir(self.workspace)
-            .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never")
             .stdin(Stdio::null())
