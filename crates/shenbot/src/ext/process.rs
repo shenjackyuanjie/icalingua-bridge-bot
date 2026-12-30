@@ -1,4 +1,6 @@
 //! 进程及管道的所有权与插件生命周期状态机分离。
+#[cfg(target_os = "linux")]
+mod linux;
 mod shadow;
 #[cfg(test)]
 mod tests;
@@ -113,7 +115,9 @@ pub(super) struct PluginProcess {
 
 #[cfg(windows)]
 type Child = windows::Child;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+type Child = linux::Child;
+#[cfg(not(any(windows, target_os = "linux")))]
 type Child = tokio::process::Child;
 #[cfg(windows)]
 type ChildStdin = windows::Stdin;
@@ -139,10 +143,20 @@ impl PreparedPlugin {
             if let Some(dir) = &prepared.working_dir {
                 command.current_dir(dir);
             }
+            #[cfg(target_os = "linux")]
+            let sigchld = linux::configure(&mut command)?;
             let mut child = command.spawn()?;
             let stdin = child.stdin.take().expect("已配置 stdin 管道");
             let stdout = child.stdout.take().expect("已配置 stdout 管道");
             let stderr = child.stderr.take().expect("已配置 stderr 管道");
+            #[cfg(target_os = "linux")]
+            let child = {
+                let child = linux::Child::new(child, sigchld);
+                linux::tune_pipe(&stdin);
+                linux::tune_pipe(&stdout);
+                linux::tune_pipe(&stderr);
+                child
+            };
             (child, stdin, stdout, stderr)
         };
 

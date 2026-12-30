@@ -110,7 +110,7 @@ impl PluginHandler for Fixture {
             emit(&host, "boot").await;
             std::process::exit(9);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self.mode == "tree" {
             use std::process::Stdio;
             let mut descendant =
@@ -120,7 +120,7 @@ impl PluginHandler for Fixture {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()
-                    .expect("启动 Job Object 内的后代进程");
+                    .expect("启动测试插件的后代进程");
             emit(&host, &format!("descendant:{}", descendant.id().expect("获得后代进程号"))).await;
             tokio::spawn(async move {
                 let _ = descendant.wait().await;

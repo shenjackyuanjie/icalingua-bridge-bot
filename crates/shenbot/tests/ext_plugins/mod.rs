@@ -45,7 +45,7 @@ fn main() {
         "overlap_routes_new_events_and_drains_old_actions",
         "crash_backoff_and_circuit_breaker",
         "extended_events_and_actions",
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         "shutdown_kills_process_tree",
     ];
     if args.iter().any(|arg| arg == "--list") {
@@ -70,7 +70,7 @@ fn main() {
                         crash_backoff_and_circuit_breaker().await
                     }
                     "extended_events_and_actions" => extended_events_and_actions().await,
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     "shutdown_kills_process_tree" => shutdown_kills_process_tree().await,
                     _ => unreachable!(),
                 }
@@ -691,20 +691,35 @@ async fn wait_for(mut condition: impl FnMut() -> bool) {
     .expect("外部插件状态未按期切换");
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 async fn shutdown_kills_process_tree() {
+    #[cfg(windows)]
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    #[cfg(windows)]
     use windows_sys::Win32::Foundation::STILL_ACTIVE;
+    #[cfg(windows)]
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
+    #[cfg(windows)]
     fn open(pid: u32) -> OwnedHandle {
         // pid 来自测试夹具。保留句柄直到断言完成，避免把 PID 复用误判成残留。
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
         // OpenProcess 成功返回当前调用方独占所有权的进程句柄。
         unsafe { OwnedHandle::from_raw_handle(handle) }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open(pid: u32) -> std::os::fd::OwnedFd {
+        use std::os::fd::{FromRawFd as _, OwnedFd};
+
+        // 在关停前固定进程身份；pidfd 可区分已退出但尚未被 PID 1 回收的后代。
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // pidfd_open 成功返回新的独占文件描述符。
+        unsafe { OwnedFd::from_raw_fd(fd as _) }
     }
 
     let mut fixture = FixtureHost::new("tree", ReloadMode::Serial).await;
@@ -716,6 +731,20 @@ async fn shutdown_kills_process_tree() {
         .expect("有效的后代进程号");
     let handles = [open(parent_pid), open(child_pid)];
     fixture.host.shutdown().await;
+    #[cfg(target_os = "linux")]
+    for handle in handles {
+        use std::os::fd::AsRawFd as _;
+
+        let mut fd = libc::pollfd {
+            fd: handle.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SIGKILL 送达后，后代仍可能需要少量时间完成退出。
+        wait_for(|| unsafe { libc::poll(&mut fd, 1, 0) } == 1 && fd.revents & libc::POLLIN != 0)
+            .await;
+    }
+    #[cfg(windows)]
     for handle in handles {
         let mut status = 0;
         // 仍持有有效句柄，且 status 指向有效的本地变量。

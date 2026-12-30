@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read as _, Write as _},
@@ -50,7 +52,11 @@ impl RunDirectory {
                 "{SESSION_PREFIX}{:08x}-{now:032x}-{sequence:016x}",
                 std::process::id()
             ));
-            match fs::create_dir(&candidate) {
+            #[cfg(target_os = "linux")]
+            let created = fs::DirBuilder::new().mode(0o700).create(&candidate);
+            #[cfg(not(target_os = "linux"))]
+            let created = fs::create_dir(&candidate);
+            match created {
                 Ok(()) => break candidate,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
@@ -105,7 +111,12 @@ impl RunDirectory {
         }
         let mut copy = OpenOptions::new().write(true).create_new(true).open(&dest)?;
         let result = io::copy(&mut source, &mut copy);
-        #[cfg(unix)]
+        // 副本归宿主所有，不继承源文件的特殊位、写权限或其他用户权限，也不补执行位。
+        #[cfg(target_os = "linux")]
+        let result = result.and_then(|_| {
+            copy.set_permissions(fs::Permissions::from_mode(metadata.permissions().mode() & 0o500))
+        });
+        #[cfg(all(unix, not(target_os = "linux")))]
         let result = result.and_then(|_| copy.set_permissions(metadata.permissions()));
         drop(copy);
         if let Err(error) = result {
@@ -348,6 +359,13 @@ mod tests {
         let prepared = runtime.prepare("test", 1, &binary, &[], None)?;
         let live = &prepared.0.executable;
         let session = live.parent().unwrap().to_owned();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            assert_eq!(fs::metadata(&session)?.permissions().mode() & 0o077, 0);
+            assert_eq!(fs::metadata(live)?.permissions().mode() & 0o7111, 0, "不补执行位");
+        }
 
         let orphan = root
             .path()

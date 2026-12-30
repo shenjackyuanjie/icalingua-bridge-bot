@@ -47,6 +47,59 @@ fn stderr_sanitizer_strips_ansi_and_keeps_quotes_readable() {
     assert_eq!(sanitize_stderr_line(raw), "INFO job=\"674f7028\" msg='ok'\\u{7}");
 }
 
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::{io, path::Path, time::Duration};
+
+    use ica_ext_sdk::{LogLevel, PluginToHost, encode_frame};
+    use tokio::time::timeout;
+
+    use super::Scratch;
+    use crate::ext::process::{PluginProcess, ProcessRuntime};
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    async fn spawn_tree(root: &Path) -> io::Result<PluginProcess> {
+        let frame = encode_frame(&PluginToHost::Log {
+            level: LogLevel::Info,
+            message: "ready".into(),
+        })
+        .unwrap();
+        // 后代自己报告就绪，并一直持有 stdout；只有它也退出才能读到 EOF。
+        let args = [
+            "-c".into(),
+            r#"(printf %s "$1"; exec sleep 30) & read -r line; printf %s "$1"; exit 7"#.into(),
+            "fixture".into(),
+            String::from_utf8(frame).unwrap(),
+        ];
+        let runtime = ProcessRuntime::new(root)?;
+        let prepared = runtime.prepare("fixture", 1, Path::new("/bin/sh"), &args, None)?;
+        let mut process = prepared.spawn()?;
+        assert!(timeout(LIMIT, process.stdout.recv()).await??.is_some());
+        Ok(process)
+    }
+
+    #[tokio::test]
+    async fn normal_exit_closes_descendant_pipe_and_keeps_tail() -> io::Result<()> {
+        let scratch = Scratch::new()?;
+        let mut process = spawn_tree(scratch.path()).await?;
+        drop(process.stdin);
+        assert_eq!(timeout(LIMIT, process.child.wait()).await??.code(), Some(7));
+        assert!(timeout(LIMIT, process.stdout.recv()).await??.is_some());
+        assert!(timeout(LIMIT, process.stdout.recv()).await??.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_child_closes_descendant_pipe() -> io::Result<()> {
+        let scratch = Scratch::new()?;
+        let mut process = spawn_tree(scratch.path()).await?;
+        drop(process.child);
+        assert!(timeout(LIMIT, process.stdout.recv()).await??.is_none());
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use std::{
