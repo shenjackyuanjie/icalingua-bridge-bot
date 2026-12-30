@@ -40,6 +40,7 @@ fn installed_plugin_socketio_host() {
         allow_rooms: None,
     };
     let config = BotConfig {
+        enable_ica: true,
         enable_py: true,
         ica: Some(ica.clone()),
         py: Some(PyConfig {

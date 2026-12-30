@@ -1,6 +1,9 @@
 //! 随每次 Bot 运行注册的内置插件。命令的开关与共享数据的生命周期相互独立。
 pub(crate) mod cache;
 mod commands;
+mod message;
+mod permission;
+mod room;
 mod services;
 
 use std::sync::{
@@ -19,6 +22,10 @@ use crate::{
     },
 };
 pub(crate) use commands::help;
+pub use message::MessageService;
+pub(crate) use permission::ExpectedAccount;
+pub use permission::PermissionService;
+pub use room::RoomService;
 pub(crate) use services::message_snapshot;
 pub use services::{MessageCacheService, StatusService};
 
@@ -65,7 +72,10 @@ impl Plugin {
 }
 
 pub(crate) struct BuiltinBackend {
-    plugins: [Plugin; 5],
+    plugins: [Plugin; 8],
+    pub(crate) permission: PermissionService,
+    pub(crate) message: MessageService,
+    pub(crate) room: RoomService,
     pub(crate) status: StatusService,
     pub(crate) cache: MessageCacheService,
     fetch_slot: Arc<Semaphore>,
@@ -75,9 +85,22 @@ pub(crate) struct BuiltinBackend {
 impl BuiltinBackend {
     pub(crate) fn new(context: Weak<BotContext>) -> Self {
         let status = StatusService(context.clone());
+        let permission = PermissionService::new(context.clone());
+        let message = MessageService {
+            permission: permission.clone(),
+        };
+        let room = RoomService {
+            permission: permission.clone(),
+        };
         let cache = MessageCacheService(context);
         Self {
+            permission: permission.clone(),
+            message: message.clone(),
+            room: room.clone(),
             plugins: [
+                Plugin::service("builtin.permission", "权限与账号服务", permission),
+                Plugin::service("builtin.message", "消息发送服务", message),
+                Plugin::service("builtin.room", "房间与成员服务", room),
                 Plugin::service("builtin.status", "宿主状态服务", status.clone()),
                 Plugin::service("builtin.cache", "已加载消息服务", cache.clone()),
                 Plugin::commands("builtin.admin", "插件管理与帮助", commands::ADMIN, None),

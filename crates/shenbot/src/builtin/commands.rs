@@ -6,7 +6,7 @@ use rust_socketio::asynchronous::Client;
 use serde_json::json;
 use tracing::{Level, event, info};
 
-use super::BuiltinBackend;
+use super::{BuiltinBackend, ExpectedAccount, permission::Source};
 use crate::{
     VERSION,
     data_struct::{
@@ -16,12 +16,8 @@ use crate::{
         },
         tailchat::messages::ReceiveMessage,
     },
-    host::{BotHost, ExpectedAccount, PluginAction, PluginChange},
-    ica::{
-        client::{bridge, send_message},
-        connection::ConnectionState,
-        event_state,
-    },
+    host::{BotHost, PluginAction, PluginChange},
+    ica::{client::bridge, connection::ConnectionState, event_state},
     version_for,
 };
 
@@ -85,14 +81,6 @@ pub(super) const ADMIN: CommandRegistry<Action> = CommandRegistry::new(&[
 struct Invocation {
     action: Action,
     target: String,
-    admin: bool,
-}
-
-#[derive(Clone, Copy)]
-struct Source {
-    ica: bool,
-    from_self: bool,
-    reply: bool,
     admin: bool,
 }
 
@@ -174,67 +162,57 @@ impl IcaAdmin {
     }
 }
 
-impl BotHost {
+impl BuiltinBackend {
     /// 候选与 sender 过滤已经结束；命令完成后才把原消息交给普通 hook。
     pub(crate) async fn receive_ica_message(
-        self: &Arc<Self>,
+        host: &Arc<BotHost>,
         message: NewMessage,
         client: Client,
         connection: &ConnectionState<Client>,
     ) {
         let generation = connection.generation;
-        if !self.context.builtin.cache.record_live(generation, &message) {
+        let context = &host.context;
+        if !context.builtin.cache.record_live(generation, &message) {
             return;
         }
-        let source = Source {
-            ica: true,
-            from_self: self
-                .context
-                .read_ica(|status| message.is_from_self(status.online_status.qqid))
-                || connection.account == Some(message.sender_id()),
-            reply: message.is_reply(),
-            admin: self.context.config.ica().admin_list.contains(&message.sender_id()),
-        };
-        let command =
-            self.context
-                .builtin
-                .resolve(message.content(), self.context.client_id(), source);
-        let (command, binding) =
-            IcaAdmin::authorize(command, connection, &self.expected_account, message.sender_id());
-        let host = self.clone();
-        dispatch(self, command, binding, move |reply| async move {
-            if host.ica_connection().with_open_generation(generation, || ()).is_none() {
+        let command = context.builtin.permission.ica_source(connection.account, &message).and_then(
+            |source| context.builtin.resolve(message.content(), context.client_id(), source),
+        );
+        let (command, binding) = IcaAdmin::authorize(
+            command,
+            connection,
+            &context.expected_account,
+            message.sender_id(),
+        );
+        let worker = host.clone();
+        dispatch(host, command, binding, move |reply| async move {
+            let host = worker;
+            let current = host.ica_connection().current();
+            if !host.context.expected_account.accepts_event(&current, generation) {
                 return;
             }
-            let reply = reply.filter(|_| {
-                binding.is_none_or(|session| session.matches(&host.ica_connection().current()))
-            });
+            let reply = reply.filter(|_| binding.is_none_or(|session| session.matches(&current)));
+            let sender = &host.context.builtin.message;
             match reply {
                 Some(Reply::Text(text)) => {
-                    send_message(&client, &message.reply_with(&text), &host.context).await;
+                    let _ = sender.send(generation, &message.reply_with(&text)).await;
                 }
                 Some(Reply::FetchRoom) => {
                     let session = binding.expect("ICA 拉取命令已经绑定管理会话");
                     if let Ok(permit) = host.context.builtin.fetch_slot.clone().try_acquire_owned()
                     {
-                        send_message(
-                            &client,
-                            &message.reply_with("正在更新当前群消息"),
-                            &host.context,
-                        )
-                        .await;
-                        let (client, host, room) = (client.clone(), host.clone(), message.room_id);
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            fetch_messages(&client, room, &host, session).await;
-                        });
+                        let notice = message.reply_with("正在更新当前群消息");
+                        if sender.send(generation, &notice).await.is_ok() {
+                            let host = host.clone();
+                            let room = message.room_id;
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                fetch_messages(room, &host, session).await;
+                            });
+                        }
                     } else {
-                        send_message(
-                            &client,
-                            &message.reply_with("消息更新正在进行，请稍后再试"),
-                            &host.context,
-                        )
-                        .await;
+                        let notice = message.reply_with("消息更新正在进行，请稍后再试");
+                        let _ = sender.send(generation, &notice).await;
                     }
                 }
                 None => {}
@@ -245,29 +223,25 @@ impl BotHost {
     }
 
     pub(crate) async fn receive_tailchat_message(
-        self: &Arc<Self>,
+        host: &Arc<BotHost>,
         message: ReceiveMessage,
         client: Client,
     ) {
-        let source = Source {
-            ica: false,
-            from_self: self.context.read_tailchat(|state| message.is_from_self(&state.user_id)),
-            reply: message.is_reply(),
-            admin: self.context.config.tailchat().admin_list.contains(&message.sender_id),
-        };
-        let command =
-            self.context.builtin.resolve(&message.content, self.context.client_id(), source);
-        let host = self.clone();
-        dispatch(self, command, None, move |reply| async move {
+        let context = &host.context;
+        let command = context.builtin.permission.tailchat_source(&message).and_then(|source| {
+            context.builtin.resolve(&message.content, context.client_id(), source)
+        });
+        let worker = host.clone();
+        dispatch(host, command, None, move |reply| async move {
             if let Some(Reply::Text(text)) = reply {
                 crate::tailchat::client::send_message(
                     &client,
                     &message.reply_with(&text),
-                    &host.context,
+                    &worker.context,
                 )
                 .await;
             }
-            host.dispatch_tailchat_message(&message, &client).await;
+            worker.dispatch_tailchat_message(&message, &client).await;
         })
         .await;
     }
@@ -332,11 +306,18 @@ async fn dispatch<F, Fut>(
 }
 
 /// 必须在 Socket.IO 回调外等待真实 ACK，否则读循环无法消费回包。
-async fn fetch_messages(client: &Client, room: RoomId, host: &BotHost, session: IcaAdmin) {
-    if !host.is_accepting() || !session.matches(&host.ica_connection().current()) {
+async fn fetch_messages(room: RoomId, host: &BotHost, session: IcaAdmin) {
+    let permission = &host.context.builtin.permission;
+    if !host.is_accepting() || permission.check_room(room).is_err() {
         return;
     }
-    match bridge::fetch_messages(client, room, json!({}), Duration::from_secs(10)).await {
+    let Ok((_, account, client)) = permission.current_client(Some(session.generation)) else {
+        return;
+    };
+    if account != session.account {
+        return;
+    }
+    match bridge::fetch_messages(&client, room, json!({}), Duration::from_secs(10)).await {
         Ok(values) => {
             let updates = host.ica_connection().subscribe();
             let current = updates.borrow();
@@ -475,12 +456,14 @@ mod tests {
         let backend = BuiltinBackend::new(std::sync::Weak::new());
         let connection = crate::ica::connection::Connection::default();
         let guard = connection.begin();
-        let expected = ExpectedAccount::new(Some(10001));
+        let expected = ExpectedAccount::new(None);
         let authorize = |text| {
             let command = backend.resolve(text, "test", ADMIN);
             IcaAdmin::authorize(command, &connection.current(), &expected, 77)
         };
         let reload = "/bot-reload-test child";
+        connection.online_data(guard.generation, (), Some(20002), false);
+        assert!(authorize(reload).0.is_none(), "未就绪的账号不能抢先绑定");
         connection.online_data(guard.generation, (), Some(10001), true);
         let (_, session) = authorize(reload);
         let session = session.unwrap();
@@ -489,10 +472,11 @@ mod tests {
         assert!(!session.matches(&connection.current()), "同代换号后不得执行或回复");
         assert!(authorize(reload).0.is_none());
         assert!(authorize("/bot-fetch").0.is_none());
-        assert!(authorize("/bot-ls").0.is_some());
+        assert!(!expected.accepts_event(&connection.current(), guard.generation));
         let next = connection.begin();
         connection.online_data(next.generation, (), Some(10001), true);
         assert!(!session.matches(&connection.current()), "重连后不得回复旧命令");
+        assert!(!expected.accepts_event(&connection.current(), guard.generation));
         assert!(authorize("/bot-fetch").1.is_some());
     }
 }

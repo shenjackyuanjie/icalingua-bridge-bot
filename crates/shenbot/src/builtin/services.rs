@@ -46,14 +46,45 @@ impl MessageCacheService {
         let Some(context) = self.0.upgrade() else {
             return false;
         };
-        context
-            .ica_connection
-            .with_open_generation(generation, || {
-                context.update_ica(|state| {
-                    state.store_loaded_messages(message.room_id, vec![message.msg.clone()], false);
-                });
+        let permission = &context.builtin.permission;
+        if permission.check_room(message.room_id).is_err()
+            || permission.is_filtered(message.msg.sender_id)
+        {
+            return false;
+        }
+        permission
+            .update_incoming(generation, |state| {
+                state.store_loaded_messages(message.room_id, vec![message.msg.clone()], false);
             })
             .is_some()
+    }
+
+    /// 持有连接读锁直到缓存读取完成，旧 Python 客户端不能读取下一代的缓存。
+    pub(crate) fn read_loaded(
+        &self,
+        generation: Option<u64>,
+        room_id: i64,
+        limit: usize,
+    ) -> Result<(i64, Vec<messages::Message>), String> {
+        let context = self.0.upgrade().ok_or("宿主已释放")?;
+        context.builtin.permission.check_room(room_id)?;
+        let updates = context.ica_connection.subscribe();
+        let session = updates.borrow();
+        if generation.is_some_and(|g| {
+            g != session.generation || context.expected_account.ready(&session).is_none()
+        }) {
+            return Err("ICA 连接已切换或未就绪，无法读取缓存".into());
+        }
+        context.read_ica(|state| {
+            let current = state.online_status.qqid;
+            let account = context.expected_account.get().unwrap_or(current);
+            if current > 0 && account != current
+                || session.account.is_some_and(|id| account > 0 && id != account)
+            {
+                return Err("ICA 账号不匹配，无法读取缓存".into());
+            }
+            Ok((account, state.get_loaded_messages(room_id, limit)))
+        })
     }
 
     pub fn get_loaded_messages(
@@ -62,23 +93,12 @@ impl MessageCacheService {
         limit: usize,
     ) -> Result<Vec<NewMessage>, String> {
         let context = self.0.upgrade().ok_or("宿主已释放")?;
-        let config = context.config.ica.as_ref().ok_or("未配置 ICA")?;
-        if room_id == 0 || !config.allows_room(room_id) {
-            return Err("该房间不在宿主的 ICA 允许列表中".into());
-        }
-        let (account, loaded) = context.read_ica(|state| {
-            let current = state.online_status.qqid;
-            let account = context.expected_account.get().unwrap_or(current);
-            if current > 0 && account != current {
-                return Err("ICA 账号不匹配，无法读取缓存");
-            }
-            Ok((account, state.get_loaded_messages(room_id, limit)))
-        })?;
+        let (account, loaded) = self.read_loaded(None, room_id, limit)?;
         Ok(loaded
             .into_iter()
             .map(|msg| {
                 message_snapshot(
-                    &config.admin_list,
+                    &context.builtin.permission,
                     account,
                     &messages::NewMessage::new(room_id, msg),
                 )
@@ -89,7 +109,7 @@ impl MessageCacheService {
 
 /// 历史与实时事件使用同一套身份、引用及附件转换。
 pub(crate) fn message_snapshot(
-    admin_list: &[i64],
+    permission: &super::permission::PermissionService,
     account: i64,
     value: &messages::NewMessage,
 ) -> NewMessage {
@@ -103,7 +123,7 @@ pub(crate) fn message_snapshot(
         content: message.content.clone(),
         time_ms: message.time.timestamp_millis(),
         is_from_self: account == message.sender_id,
-        is_admin: admin_list.contains(&message.sender_id),
+        is_admin: permission.is_admin(message.sender_id),
         is_reply: message.reply.is_some(),
         reply_to: message.reply.as_ref().map(reply_snapshot),
         files: message.files.iter().map(file_snapshot).collect(),

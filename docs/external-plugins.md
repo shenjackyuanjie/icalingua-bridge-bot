@@ -13,6 +13,9 @@ Bot 只启动一个进程。原生处理器通过 `HostClient` 调用 Bot，和�
 
 | ID | 功能 | 管理 |
 | --- | --- | --- |
+| `builtin.permission` | 管理员、过滤名单、房间许可与账号绑定 | 常驻 |
+| `builtin.message` | ICA 发送、图片、引用、合并转发和撤回 | 常驻 |
+| `builtin.room` | 房间快照、好友与群目录、成员、禁言、签到和戳一戳 | 常驻 |
 | `builtin.status` | 宿主状态和缓存计数 | 常驻 |
 | `builtin.cache` | 按账号、房间隔离的有界消息缓存 | 常驻 |
 | `builtin.admin` | `/bot-ls`、`/bot-help`、启停和重载 | 常驻，防止禁用恢复入口 |
@@ -20,6 +23,13 @@ Bot 只启动一个进程。原生处理器通过 `HostClient` 调用 Bot，和�
 | `builtin.fetch` | `/bot-fetch` 更新当前房间 | 本次运行可启停 |
 
 `/bot-ls` 显示实例标识与活动状态。管理员直接发送 `/bot-disable-<client-id> builtin.info` 或 `/bot-enable-<client-id> builtin.info`；内置代码随 Bot 编译，不能热重载。内置 ID 先注册；原生库（含禁用项）先于 Python 占用 ID。不得用同名脚本覆盖。
+
+## 会话与权限
+
+- ICA 的内置命令、原生 `HostClient` 与 Python 高层接口共用服务。原生调用沿用 SDK 方法，不必依赖 Bot 内部类型。管理员操作要求直接发送；引用和机器人自身消息不能触发管理命令。Tailchat 沿用自身的账号与管理员规则。
+- `allow_rooms` 使用群负号、私聊正号。房间快照、群和好友目录、Python 跨房搜索只返回获准房间；读取缓存与查询成员也检查房间。断开、换号或本代尚未收到完整 `setAllRooms` 时，房间列表为空。
+- Python 回调中的 `IcaClient` 属于产生事件的连接。重连后从新回调取客户端；旧客户端的发送、撤回、群操作失败，查询可抛 `RuntimeError`。图片或文件准备完毕后再核对连接；发送成功仅表示受理，结果不明不会自动重发。
+- 原生库和 Python 都应来自可信来源。底层 `emit_event`、`request_event` 和原始 Bridge hook 保留协议语义，房间许可不是对插件的安全沙箱。
 
 ## 开发和更新
 

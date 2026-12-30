@@ -12,14 +12,9 @@ use serde_json::{Value, json};
 use tracing::{Level, event};
 
 use crate::data_struct::ica::messages::raw::RawSendMessage;
-use crate::data_struct::ica::messages::{DeleteMessage, Message, NewMessage, SendMessage};
+use crate::data_struct::ica::messages::{Message, NewMessage, SendMessage};
 use crate::data_struct::ica::{MessageId, RoomId, UserId};
 use crate::ica::client::{bridge, files};
-use crate::ica::client::{
-    delete_message, get_group_members, get_muted_group_members, get_nt_pic_url_by_file_id,
-    handle_request, report_read, send_message, send_poke, send_room_sign_in, send_string_message,
-    set_group_ban,
-};
 use crate::py::{
     binding::RuntimeBinding,
     host::PluginHost,
@@ -28,7 +23,7 @@ use crate::py::{
 };
 
 use super::{
-    bridge_contract::{decode_query_messages, json_args, query_timeout, validate_forward_nodes},
+    bridge_contract::{json_args, query_timeout, validate_forward_nodes},
     message::{DeleteMessagePy, NewMessagePy},
     room::{IcaGroupMemberPy, IcaRoomPy},
     send::SendMessagePy,
@@ -37,6 +32,7 @@ use super::{
 #[pyclass]
 #[pyo3(name = "IcaStatus")]
 pub struct IcaStatusPy {
+    generation: Option<u64>,
     binding: RuntimeBinding,
 }
 
@@ -46,6 +42,7 @@ impl IcaStatusPy {
     /// 构造供 Python 调用的新实例。
     pub fn py_new(py: Python<'_>) -> PyResult<Self> {
         Ok(Self {
+            generation: None,
             binding: RuntimeBinding::from_module(py)?,
         })
     }
@@ -130,14 +127,17 @@ impl IcaStatusPy {
         })
     }
     #[getter]
-    /// 获取当前用户加入的所有房间
+    /// 获取本代完整快照中宿主允许的房间
     ///
     /// 添加自 2.0.1
     pub fn get_rooms(&self, py: Python<'_>) -> Vec<IcaRoomPy> {
         py.detach(|| {
             self.binding
                 .context
-                .read_ica(|state| state.rooms.iter().map(|r| r.into()).collect())
+                .builtin
+                .room
+                .map_rooms(self.generation, |room| room.into())
+                .unwrap_or_default()
         })
     }
     #[getter]
@@ -160,6 +160,7 @@ impl IcaStatusPy {
 #[pyclass(from_py_object)]
 #[pyo3(name = "IcaClient")]
 pub struct IcaClientPy {
+    generation: u64,
     pub client: Client,
     binding: RuntimeBinding,
 }
@@ -335,9 +336,16 @@ impl IcaClientPy {
         room_id: RoomId,
         limit: usize,
     ) -> PyResult<Vec<NewMessagePy>> {
-        let messages = self.binding.with_host(py, |host| {
-            host.context.read_ica(|state| state.get_loaded_messages(room_id, limit))
-        })?;
+        let messages = self
+            .binding
+            .with_host(py, |host| {
+                host.context
+                    .builtin
+                    .cache
+                    .read_loaded(Some(self.generation), room_id, limit)
+                    .map(|(_, loaded)| loaded)
+            })?
+            .map_err(PyRuntimeError::new_err)?;
         Ok(messages
             .into_iter()
             .map(|message| {
@@ -349,38 +357,24 @@ impl IcaClientPy {
     #[pyo3(signature = (timeout = 15.0))]
     pub fn get_system_messages(&self, py: Python<'_>, timeout: f64) -> PyResult<Py<PyAny>> {
         let timeout = query_timeout(timeout)?;
-        let value = self
-            .binding
-            .with_host(py, |host| {
-                host.context
-                    .runtime
-                    .block_on(bridge::get_system_messages(&self.client, timeout))
-            })?
-            .map_err(PyRuntimeError::new_err)?;
+        let value =
+            self.run(py, self.services().room.get_system_messages(Some(self.generation), timeout))?;
         json_to_py(py, &value)
     }
 
     #[pyo3(signature = (timeout = 15.0))]
     pub fn get_friends(&self, py: Python<'_>, timeout: f64) -> PyResult<Py<PyAny>> {
         let timeout = query_timeout(timeout)?;
-        let values = self
-            .binding
-            .with_host(py, |host| {
-                host.context.runtime.block_on(bridge::get_friends(&self.client, timeout))
-            })?
-            .map_err(PyRuntimeError::new_err)?;
+        let values =
+            self.run(py, self.services().room.get_friends(Some(self.generation), timeout))?;
         json_to_py(py, &Value::Array(values))
     }
 
     #[pyo3(signature = (timeout = 15.0))]
     pub fn get_groups(&self, py: Python<'_>, timeout: f64) -> PyResult<Py<PyAny>> {
         let timeout = query_timeout(timeout)?;
-        let values = self
-            .binding
-            .with_host(py, |host| {
-                host.context.runtime.block_on(bridge::get_groups(&self.client, timeout))
-            })?
-            .map_err(PyRuntimeError::new_err)?;
+        let values =
+            self.run(py, self.services().room.get_groups(Some(self.generation), timeout))?;
         json_to_py(py, &Value::Array(values))
     }
 
@@ -416,14 +410,17 @@ impl IcaClientPy {
     ) -> PyResult<bool> {
         let nodes = py_to_json(nodes)?;
         validate_forward_nodes(&nodes, target)?;
-        let args = vec![nodes, json!(dm.unwrap_or(target > 0)), json!(origin), json!(target)];
-        self.binding.with_host(py, |host| {
-            host.context
-                .runtime
-                .block_on(bridge::emit_event(&self.client, "makeForward", args))
-                .map(|_| true)
-                .map_err(PyRuntimeError::new_err)
-        })?
+        self.run(
+            py,
+            self.services().message.send_merged_forward(
+                Some(self.generation),
+                target,
+                nodes,
+                dm,
+                origin,
+            ),
+        )
+        .map(|_| true)
     }
 
     /// 分片上传文件，返回 Bridge 哈希引用；不提交到 QQ。
@@ -434,6 +431,7 @@ impl IcaClientPy {
         data: Vec<u8>,
     ) -> PyResult<String> {
         self.binding.with_host(py, |host| {
+            self.check_session(None).map_err(PyRuntimeError::new_err)?;
             host.context
                 .runtime
                 .block_on(files::upload_file_to_bridge(&self.client, &file_name, &data))
@@ -456,22 +454,22 @@ impl IcaClientPy {
     ) -> PyResult<bool> {
         let reply = reply.map(py_to_json).transpose()?;
         let at = json_args(at)?;
-        self.binding.with_host(py, |host| {
-            host.context
-                .runtime
-                .block_on(files::upload_and_send_file(
-                    &self.client,
-                    room_id,
-                    &content,
-                    reply,
-                    at,
-                    &file_name,
-                    &mime,
-                    &data,
-                ))
-                .map(|_| true)
-                .map_err(PyRuntimeError::new_err)
-        })?
+        self.run(py, async {
+            self.check_session(Some(room_id))?;
+            let value = files::prepare_file_message(
+                &self.client,
+                room_id,
+                &content,
+                reply,
+                at,
+                &file_name,
+                &mime,
+                &data,
+            )
+            .await?;
+            self.services().message.send_value(self.generation, value).await?;
+            Ok(true)
+        })
     }
 
     /// group_id 使用正群号；只有 uploadGroupFile 返回真实业务 {ok,error?} ACK。
@@ -487,6 +485,7 @@ impl IcaClientPy {
         let value = self
             .binding
             .with_host(py, |host| {
+                self.check_group(group_id)?;
                 host.context.runtime.block_on(files::upload_group_file(
                     &self.client,
                     group_id,
@@ -514,6 +513,7 @@ impl IcaClientPy {
         let value = self
             .binding
             .with_host(py, |host| {
+                self.check_group(group_id)?;
                 host.context.runtime.block_on(files::file_manager_request(
                     &self.client,
                     &host.context,
@@ -550,11 +550,7 @@ impl IcaClientPy {
     /// 发送 QQ 已读上报事件；只保证 emit，失败时抛 RuntimeError。
     /// 当前独立 oicq Bridge 未注册 reportRead，emit 成功不表示 QQ 已读已上报。
     pub fn report_read(&self, py: Python<'_>, message_id: String) -> PyResult<()> {
-        self.binding.with_host(py, |host| {
-            let rt = &host.context.runtime;
-            rt.block_on(report_read(&self.client, &message_id))
-                .map_err(PyRuntimeError::new_err)
-        })?
+        self.run(py, self.services().message.report_read(Some(self.generation), message_id))
     }
 
     /// 批准或拒绝好友/群申请；成功只表示请求已发送。
@@ -566,11 +562,12 @@ impl IcaClientPy {
         flag: String,
         accept: bool,
     ) -> PyResult<()> {
-        self.binding.with_host(py, |host| {
-            let rt = &host.context.runtime;
-            rt.block_on(handle_request(&self.client, &request_type, &flag, accept))
-                .map_err(PyRuntimeError::new_err)
-        })?
+        self.run(
+            py,
+            self.services()
+                .room
+                .handle_request(Some(self.generation), request_type, flag, accept),
+        )
     }
 
     /// 请求 QQ NT 图片新地址；12 秒 ACK 超时或无效地址会抛出 RuntimeError。
@@ -581,35 +578,26 @@ impl IcaClientPy {
         file_id: String,
         app_id: String,
     ) -> PyResult<String> {
-        self.binding.with_host(py, |host| {
-            let rt = &host.context.runtime;
-            rt.block_on(get_nt_pic_url_by_file_id(&self.client, &file_id, &app_id))
-                .map_err(PyRuntimeError::new_err)
-        })?
+        self.run(
+            py,
+            self.services().message.get_nt_pic_url(Some(self.generation), file_id, &app_id),
+        )
     }
 
     /// 签到
     ///
     /// 添加自 1.6.5 版本
     pub fn send_room_sign_in(&self, py: Python<'_>, room_id: RoomId) -> bool {
-        self.binding
-            .with_host(py, |host| {
-                let rt = &host.context.runtime;
-                rt.block_on(send_room_sign_in(&self.client, room_id))
-            })
-            .unwrap_or(false)
+        self.run(py, self.services().room.send_room_sign_in(Some(self.generation), room_id))
+            .is_ok()
     }
 
     /// 戳一戳
     ///
     /// 添加自 1.6.5 版本
     pub fn send_poke(&self, py: Python<'_>, room_id: RoomId, user_id: UserId) -> bool {
-        self.binding
-            .with_host(py, |host| {
-                let rt = &host.context.runtime;
-                rt.block_on(send_poke(&self.client, room_id, user_id))
-            })
-            .unwrap_or(false)
+        self.run(py, self.services().room.send_poke(Some(self.generation), room_id, user_id))
+            .is_ok()
     }
 
     /// 禁言指定群成员
@@ -622,12 +610,13 @@ impl IcaClientPy {
         user_id: UserId,
         duration: u64,
     ) -> bool {
-        self.binding
-            .with_host(py, |host| {
-                let rt = &host.context.runtime;
-                rt.block_on(set_group_ban(&self.client, room_id, user_id, duration))
-            })
-            .unwrap_or(false)
+        self.run(
+            py,
+            self.services()
+                .room
+                .set_group_ban(Some(self.generation), room_id, user_id, duration),
+        )
+        .is_ok()
     }
 
     /// 获取指定群聊的完整成员列表。
@@ -636,12 +625,8 @@ impl IcaClientPy {
         py: Python<'_>,
         room_id: RoomId,
     ) -> PyResult<Vec<IcaGroupMemberPy>> {
-        self.binding.with_host(py, |host| {
-            let rt = &host.context.runtime;
-            rt.block_on(get_group_members(&self.client, room_id))
-                .map(|members| members.into_iter().map(Into::into).collect())
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))
-        })?
+        self.run(py, self.services().room.group_members(Some(self.generation), room_id, false))
+            .map(|members| members.into_iter().map(Into::into).collect())
     }
 
     /// 获取指定群聊中当前仍处于禁言中的成员。
@@ -650,22 +635,14 @@ impl IcaClientPy {
         py: Python<'_>,
         room_id: RoomId,
     ) -> PyResult<Vec<IcaGroupMemberPy>> {
-        self.binding.with_host(py, |host| {
-            let rt = &host.context.runtime;
-            rt.block_on(get_muted_group_members(&self.client, room_id))
-                .map(|members| members.into_iter().map(Into::into).collect())
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))
-        })?
+        self.run(py, self.services().room.group_members(Some(self.generation), room_id, true))
+            .map(|members| members.into_iter().map(Into::into).collect())
     }
 
     /// 发送 `message` 请求或消息。
     pub fn send_message(&self, py: Python<'_>, message: SendMessagePy) -> bool {
-        self.binding
-            .with_host(py, |host| {
-                let rt = &host.context.runtime;
-                rt.block_on(send_message(&self.client, &message.msg, &host.context))
-            })
-            .unwrap_or(false)
+        self.run(py, self.services().message.send(self.generation, &message.msg))
+            .is_ok()
     }
 
     /// 发送 oicq 原始消息节点链；非法 JSON/节点抛 ValueError，不发送空消息。
@@ -681,24 +658,20 @@ impl IcaClientPy {
         self.binding.with_host(py, |host| {
             host.context
                 .runtime
-                .block_on(send_string_message(&self.client, &msg, &host.context))
+                .block_on(host.context.builtin.message.send_value(self.generation, msg))
+                .is_ok()
         })
     }
 
     /// 发送 `and_warn` 请求或消息。
     pub fn send_and_warn(&self, py: Python<'_>, message: SendMessagePy) -> bool {
-        event!(target: super::LOG_TARGET, Level::WARN, message.msg.content);
+        event!(target: super::LOG_TARGET, Level::WARN, "Python 插件请求发送提醒");
         self.send_message(py, message)
     }
 
     /// 请求删除指定消息。
     pub fn delete_message(&self, py: Python<'_>, message: DeleteMessagePy) -> bool {
-        self.binding
-            .with_host(py, |host| {
-                let rt = &host.context.runtime;
-                rt.block_on(delete_message(&self.client, &message.msg))
-            })
-            .unwrap_or(false)
+        self.delete_msg_raw(py, message.msg.room_id, message.msg.message_id)
     }
 
     /// 直接从参数撤回消息
@@ -709,19 +682,18 @@ impl IcaClientPy {
     ///
     /// 添加自: 2.0.2 版本
     pub fn delete_msg_raw(&self, py: Python<'_>, room_id: RoomId, msg_id: MessageId) -> bool {
-        let msg = DeleteMessage::new(room_id, msg_id);
-        self.binding
-            .with_host(py, |host| {
-                let rt = &host.context.runtime;
-                rt.block_on(delete_message(&self.client, &msg))
-            })
-            .unwrap_or(false)
+        self.run(
+            py,
+            self.services().message.delete_message(Some(self.generation), room_id, msg_id),
+        )
+        .is_ok()
     }
 
     #[getter]
     /// 返回 `status` 对应的数据。
     pub fn get_status(&self) -> super::IcaStatusPy {
         IcaStatusPy {
+            generation: Some(self.generation),
             binding: self.binding.clone(),
         }
     }
@@ -822,6 +794,30 @@ impl IcaClientPy {
 }
 
 impl IcaClientPy {
+    fn services(&self) -> &crate::builtin::BuiltinBackend { &self.binding.context.builtin }
+
+    fn run<T: Send>(
+        &self,
+        py: Python<'_>,
+        action: impl Future<Output = Result<T, String>> + Send,
+    ) -> PyResult<T> {
+        self.binding
+            .with_host(py, |host| host.context.runtime.block_on(action))?
+            .map_err(PyRuntimeError::new_err)
+    }
+    fn check_session(&self, room: Option<i64>) -> Result<(), String> {
+        let permission = &self.binding.context.builtin.permission;
+        if let Some(room) = room {
+            permission.check_room(room)?;
+        }
+        permission.current_client(Some(self.generation)).map(|_| ())
+    }
+    fn check_group(&self, group: i64) -> Result<(), String> {
+        if group <= 0 {
+            return Err("群号必须为正数".into());
+        }
+        self.check_session(Some(-group))
+    }
     /// 在宿主的阻塞任务中查询，结果只入有界缓存，不重放自动回复 hook。
     fn query_messages(
         &self,
@@ -833,22 +829,13 @@ impl IcaClientPy {
         let messages = self
             .binding
             .with_host(py, |host| {
-                let messages = query(host)?;
-                let messages = decode_query_messages(messages, fallback_room, cache)?;
-                if cache {
-                    host.context.update_ica(|state| {
-                        let mut rooms = std::collections::HashMap::<RoomId, Vec<Message>>::new();
-                        for message in &messages {
-                            if message.room_id != 0 {
-                                rooms.entry(message.room_id).or_default().push(message.msg.clone());
-                            }
-                        }
-                        for (room, messages) in rooms {
-                            state.store_loaded_messages(room, messages, false);
-                        }
-                    });
-                }
-                Ok::<_, String>(messages)
+                self.check_session((fallback_room != 0).then_some(fallback_room))?;
+                host.context.builtin.message.finish_query(
+                    self.generation,
+                    fallback_room,
+                    query(host)?,
+                    cache,
+                )
             })?
             .map_err(PyRuntimeError::new_err)?;
         Ok(messages
@@ -858,8 +845,9 @@ impl IcaClientPy {
     }
 
     /// 创建并初始化对应的数据结构。
-    pub fn new(client: &Client, host: &Arc<PluginHost>) -> Self {
+    pub fn new(client: &Client, host: &Arc<PluginHost>, generation: u64) -> Self {
         Self {
+            generation,
             client: client.clone(),
             binding: RuntimeBinding::new(host),
         }

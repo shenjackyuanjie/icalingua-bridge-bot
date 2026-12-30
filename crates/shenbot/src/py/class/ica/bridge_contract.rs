@@ -6,6 +6,7 @@ use pyo3::{Bound, PyAny, PyResult, exceptions::PyValueError};
 use serde_json::{Value, json};
 
 use crate::data_struct::ica::{RoomId, messages::Message};
+#[cfg(test)]
 pub use crate::ica::client::bridge::decode_query_messages;
 use crate::py::json::py_to_json;
 

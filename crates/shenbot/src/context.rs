@@ -1,6 +1,8 @@
 //! 单次 Bot 运行实例拥有的配置、状态及网络资源。
 use crate::{
-    builtin::BuiltinBackend, config::BotConfig, host::ExpectedAccount, ica::connection::Connection,
+    builtin::{BuiltinBackend, ExpectedAccount},
+    config::BotConfig,
+    ica::connection::Connection,
     status,
 };
 use rust_socketio::asynchronous::Client;
@@ -144,7 +146,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_services_isolate_concurrent_cache_updates_by_run_room_and_account() {
         use crate::{
-            builtin::{MessageCacheService, StatusService},
+            builtin::{
+                MessageCacheService, MessageService, PermissionService, RoomService, StatusService,
+            },
             config::IcaConfig,
         };
         use ica_ext_sdk::{HostClient, HostServices};
@@ -159,9 +163,9 @@ mod tests {
                 self_id: 10001,
                 notice_room: vec![],
                 notice_start: false,
-                admin_list: vec![],
-                filter_list: vec![],
-                allow_rooms: Some(vec![1]),
+                admin_list: vec![77],
+                filter_list: vec![78],
+                allow_rooms: Some(vec![1, i64::MIN]),
             }),
             ..Default::default()
         };
@@ -175,7 +179,7 @@ mod tests {
             let context = first.clone();
             workers.push(tokio::spawn(async move {
                 let msg = crate::ica::event_state::decode_add_message(
-                    &serde_json::json!({"roomId":1,"message":{"_id":id.to_string()}}),
+                    &serde_json::json!({"roomId":1,"message":{"_id":id.to_string(),"senderId":77}}),
                 )
                 .unwrap();
                 assert!(context.builtin.cache.record_live(generation, &msg));
@@ -190,11 +194,25 @@ mod tests {
             None,
             move || exports.clone(),
         );
+        let permission = client.service::<PermissionService>("builtin.permission").unwrap();
+        let message = client.service::<MessageService>("builtin.message").unwrap();
+        let rooms = client.service::<RoomService>("builtin.room").unwrap();
         let status = client.service::<StatusService>("builtin.status").unwrap();
         let cache = client.service::<MessageCacheService>("builtin.cache").unwrap();
+        assert!(permission.check_room(1).is_ok());
+        assert!(permission.check_room(i64::MIN).is_err());
+        assert!(second.builtin.permission.check_room(1).is_err());
+        assert!(second.builtin.permission.current_client(None).is_err());
+        let filtered = crate::ica::event_state::decode_add_message(
+            &serde_json::json!({"roomId":1,"message":{"_id":"filtered","senderId":78}}),
+        )
+        .unwrap();
+        assert!(!cache.record_live(generation, &filtered));
         let count = status.query_host_status().unwrap().loaded_messages_count;
         assert_eq!(count, 16);
-        assert_eq!(cache.get_loaded_messages(1, 20).unwrap().len() as u64, count);
+        let loaded = cache.get_loaded_messages(1, 20).unwrap();
+        assert_eq!(loaded.len() as u64, count);
+        assert!(loaded.iter().all(|msg| msg.is_admin));
         assert!(cache.get_loaded_messages(2, 20).is_err());
         assert_eq!(second.builtin.status.query_host_status().unwrap().loaded_messages_count, 0);
         first.update_ica(|s| {
@@ -208,6 +226,14 @@ mod tests {
         assert_eq!(status.query_host_status().unwrap().loaded_messages_count, 0);
         drop(first);
         assert!(status.query_host_status().is_err(), "插件持有的服务不应延长宿主生命周期");
+        assert!(permission.check_room(1).is_err());
+        assert!(rooms.rooms().is_empty());
+        let action = ica_ext_sdk::SendMessage {
+            room_id: 1,
+            text: Some("宿主已释放".into()),
+            ..Default::default()
+        };
+        assert!(message.send_message(action).await.is_err());
     }
     #[tokio::test]
     async fn invalid_capacity_combinations_fail_before_starting_backends() {

@@ -44,9 +44,7 @@ impl NewMessagePy {
     #[getter]
     /// 返回 `is_from_self` 对应的数据。
     pub fn get_is_from_self(&self, py: Python<'_>) -> bool {
-        py.detach(|| {
-            self.context.read_ica(|status| self.msg.is_from_self(status.online_status.qqid))
-        })
+        py.detach(|| self.context.builtin.permission.is_self(self.msg.sender_id()))
     }
     #[getter]
     /// 返回 `is_reply` 对应的数据。

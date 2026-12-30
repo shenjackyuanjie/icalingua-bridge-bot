@@ -191,12 +191,12 @@ fn file_message(
     Ok(message)
 }
 
-/// 上传本地字节，再向私聊或群聊发送普通文件；成功结果仅表示发送受理。
+/// 上传本地字节并构造普通文件消息；调用者复核连接代次后再提交。
 ///
 /// 参数完整交给 Bridge；其普通文件分支不构造回复/@消息链，content 只可能用于私聊回显，
 /// 不表示 QQ 文件会附带这些正文或引用信息。图片/音频请使用媒体接口，普通文档可明确使用 octet-stream。
 #[allow(clippy::too_many_arguments)]
-pub async fn upload_and_send_file(
+pub async fn prepare_file_message(
     client: &Client,
     room: i64,
     content: &str,
@@ -211,8 +211,7 @@ pub async fn upload_and_send_file(
     }
     let mime = ordinary_file_mime(mime)?;
     let file_hash = upload_file_to_bridge(client, file_name, data).await?;
-    let message = file_message(room, content, reply, at, mime, &file_hash, data.len())?;
-    bridge::emit_event(client, "sendMessage", vec![message]).await
+    file_message(room, content, reply, at, mime, &file_hash, data.len())
 }
 
 /// 主连接的群文件上传有真实 ACK；失败后 Bridge 会清除临时文件，故不自动重试最终提交。

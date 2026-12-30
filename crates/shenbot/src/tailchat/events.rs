@@ -79,7 +79,7 @@ pub async fn on_message(payload: Payload, client: Client, status: Arc<BotStatus>
         };
         event!(Level::INFO, "tailchat_msg {}", message.to_string().yellow());
 
-        host.receive_tailchat_message(message, client).await;
+        crate::builtin::BuiltinBackend::receive_tailchat_message(host, message, client).await;
     }
 }
 /// 处理 `msg_delete` 事件。

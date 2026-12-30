@@ -2,11 +2,10 @@
 
 use crate::context::BotContext;
 use crate::data_struct::ica::group_members::GroupMember;
-use crate::data_struct::ica::messages::{DeleteMessage, SendMessage};
+use crate::data_struct::ica::messages::DeleteMessage;
 use crate::data_struct::ica::{RoomId, RoomIdTrait, UserId};
 use crate::error::{ClientResult, IcaError};
 
-use colored::Colorize;
 use ed25519_dalek::{Signature, Signer, SigningKey};
 
 use rust_socketio::Payload;
@@ -146,99 +145,30 @@ async fn http_send_message(
     }
 }
 
-/// 申请一次性令牌，并通过 HTTP API 发送包含 Base64 图片的消息。
-async fn send_message_via_http(
+/// 文字和原始节点只 emit 一次；媒体取得令牌后再次确认连接，绝不重试 POST。
+pub(crate) async fn send_value(
     client: &Client,
-    value: &JsonValue,
+    value: JsonValue,
     context: &BotContext,
+    generation: u64,
 ) -> Result<(), String> {
-    let token = request_send_token(client).await?;
-    let api_base_url = ica_http_api_url(context);
-    http_send_message(&api_base_url, &token, value, context).await
-}
-
-/// "安全" 的 发送一条消息
-///
-/// 发送结构化 Icalingua 消息，并根据图片类型选择 Socket.IO 或 HTTP 通道。
-pub async fn send_message(client: &Client, message: &SendMessage, context: &BotContext) -> bool {
-    let value = message.as_value();
-    if message.has_base64_media() {
-        match send_message_via_http(client, &value, context).await {
-            Ok(_) => {
-                event!(Level::DEBUG, "send_message {}", format!("{message:#?}").cyan());
-                true
-            }
-            Err(e) => {
-                event!(Level::WARN, "send_message faild:{}", e.red());
-                false
-            }
-        }
+    if json_has_base64_media(&value) {
+        let token = request_send_token(client).await?;
+        context.builtin.permission.current_client(Some(generation))?;
+        http_send_message(&ica_http_api_url(context), &token, &value, context).await
     } else {
-        match client.emit("sendMessage", value).await {
-            Ok(_) => {
-                event!(Level::DEBUG, "send_message {}", format!("{message:#?}").cyan());
-                true
-            }
-            Err(e) => {
-                event!(Level::WARN, "send_message faild:{}", format!("{e:#?}").red());
-                false
-            }
-        }
+        client
+            .emit("sendMessage", value)
+            .await
+            .map_err(|_| "Bridge 未受理消息".to_owned())
     }
 }
-
-/// "安全" 的 发一个 json 消息
-///
-/// 发送原始 JSON 消息，并根据图片类型选择 Socket.IO 或 HTTP 通道。
-pub async fn send_string_message(
-    client: &Client,
-    message: &JsonValue,
-    context: &BotContext,
-) -> bool {
-    if json_has_base64_media(message) {
-        match send_message_via_http(client, message, context).await {
-            Ok(_) => {
-                event!(Level::INFO, "send_message {}", format!("{message:#?}").bright_blue());
-                true
-            }
-            Err(e) => {
-                event!(Level::WARN, "send_message faild:{}", e.red());
-                false
-            }
-        }
-    } else {
-        match client.emit("sendMessage", message.clone()).await {
-            Ok(_) => {
-                event!(Level::INFO, "send_message {}", format!("{message:#?}").bright_blue());
-                true
-            }
-            Err(e) => {
-                event!(Level::WARN, "send_message faild:{}", format!("{e:#?}").red());
-                false
-            }
-        }
-    }
-}
-
-/// "安全" 的 删除一条消息
-///
-/// 草你妈草你妈 socketio 这他妈的接口设计的也太恶心了 ( 后半句话是 CodeGeex 补全的 )
-///
 /// 请求 bridge 删除或撤回指定消息。
 pub async fn delete_message(client: &Client, message: &DeleteMessage) -> bool {
-    match client
+    client
         .emit("deleteMessage", vec![json!(message.room_id), json!(message.message_id)])
         .await
-    {
-        Ok(_) => {
-            event!(Level::DEBUG, "delete_message {}", format!("{message:#?}").yellow());
-            true
-        }
-        Err(e) => {
-            event!(Level::WARN, "delete_message faild:{}", format!("{e:#?}").red());
-            false
-        }
-    }
+        .is_ok()
 }
 
 /// 解析 `requireAuth` payload、检查协议版本并向 bridge 提交签名。

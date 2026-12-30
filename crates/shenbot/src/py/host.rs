@@ -106,11 +106,16 @@ impl PluginHost {
         super::call::ica_message_candidate_py(self, &snapshot).await;
     }
 
-    pub async fn dispatch_ica_message(self: &Arc<Self>, message: &NewMessage, client: &Client) {
+    pub async fn dispatch_ica_message(
+        self: &Arc<Self>,
+        message: &NewMessage,
+        client: &Client,
+        generation: u64,
+    ) {
         if message.msg.system {
-            super::call::ica_system_message_py(self, message, client).await;
+            super::call::ica_system_message_py(self, message, client, generation).await;
         } else {
-            super::call::ica_new_message_py(self, message, client).await;
+            super::call::ica_new_message_py(self, message, client, generation).await;
         }
     }
 

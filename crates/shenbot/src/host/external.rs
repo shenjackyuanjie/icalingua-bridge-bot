@@ -1,29 +1,27 @@
-//! 外部插件动作与既有 ICA 连接的适配；不持有 BotHost，避免形成引用环。
+//! 原生插件动作与既有 ICA 连接的适配；不持有 BotHost，避免形成引用环。
 
 use std::{
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex},
     time::{Duration, UNIX_EPOCH},
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ica_ext_sdk::{
     ConnectionState, DeleteMessage, Event, GroupMember, HelloAck, HostClient, HostServices,
-    HostStatus, Image, JoinRequest, LogLevel, MessageCandidate, MessageUpdated, NewMessage, Room,
-    SendMessage, Shutdown, ShutdownReason, async_trait,
+    HostStatus, JoinRequest, LogLevel, MessageCandidate, MessageUpdated, NewMessage, SendMessage,
+    Shutdown, ShutdownReason, async_trait,
 };
 use rust_socketio::asynchronous::Client;
 use serde_json::{Value, json};
 use shen_runtime::Manager;
-use tokio::io::AsyncReadExt;
 
 use crate::{
     context::BotContext,
-    data_struct::ica::{all_rooms, group_members, messages},
+    data_struct::ica::{all_rooms, messages},
     ica::{client, connection::Connection},
 };
 
 use super::{
-    ExpectedAccount, PluginAction, PluginChange,
+    PluginAction, PluginChange,
     plugin::{PluginBackend, PluginKind, PluginRegistry, PluginSummary},
 };
 
@@ -66,7 +64,6 @@ impl ExternalBackend {
     pub(super) fn new(
         context: &Arc<BotContext>,
         registry: &PluginRegistry,
-        expected_account: ExpectedAccount,
         units: Vec<shen_runtime::Unit>,
     ) -> anyhow::Result<Self> {
         for id in units.iter().map(|unit| unit.id.as_str()) {
@@ -74,7 +71,7 @@ impl ExternalBackend {
                 .claim(id, PluginKind::Ext)
                 .map_err(|_| anyhow::anyhow!("外部插件 ID 重复：{id}"))?;
         }
-        let services = Arc::new(IcaServices::new(context.clone(), expected_account));
+        let services = Arc::new(IcaServices::new(context.clone()));
         let core = Arc::new(Manager::with_services(units, context.builtin.services()));
         Ok(Self {
             core,
@@ -126,8 +123,8 @@ impl ExternalBackend {
         }
     }
 
-    pub(super) fn dispatch_rooms(&self, generation: u64, rooms: &[all_rooms::Room], full: bool) {
-        if let Some(rooms) = self.services.update_rooms(generation, rooms, full) {
+    pub(super) fn dispatch_rooms(&self, generation: u64) {
+        if let Some(rooms) = self.services.context.builtin.room.snapshot(Some(generation)) {
             self.core.dispatch(Event::RoomsUpdated { rooms });
         }
     }
@@ -171,21 +168,15 @@ impl Drop for ExternalBackend {
     }
 }
 
-// 路径与内联附件共享一个独立的解码后总量预算。
-const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct IcaServices {
     logger: tokio::sync::mpsc::Sender<(String, LogLevel, String)>,
     context: Arc<BotContext>,
-    expected_account: ExpectedAccount,
-    // 不能在重连或换 QQ 后把上一连接的群名装入 hello_ack。
-    rooms: RwLock<(u64, Vec<Room>)>,
 }
 
 impl IcaServices {
-    fn new(context: Arc<BotContext>, expected_account: ExpectedAccount) -> Self {
+    fn new(context: Arc<BotContext>) -> Self {
         // tracing 回调内不能再次设置线程分发器。日志不阻塞事件，最后一个发送端释放后退出。
         let (logger, mut logs) = tokio::sync::mpsc::channel::<(String, LogLevel, String)>(128);
         context.runtime.spawn(async move {
@@ -198,12 +189,7 @@ impl IcaServices {
                 }
             }
         });
-        Self {
-            logger,
-            context,
-            expected_account,
-            rooms: RwLock::default(),
-        }
+        Self { logger, context }
     }
 
     fn connection(&self) -> &Connection<Client> { &self.context.ica_connection }
@@ -231,7 +217,12 @@ impl IcaServices {
                         ext.dispatch(Event::ConnectionState(state));
                         if rooms_changed {
                             ext.dispatch(Event::RoomsUpdated {
-                                rooms: services.rooms(&current),
+                                rooms: services
+                                    .context
+                                    .builtin
+                                    .room
+                                    .snapshot(Some(current.generation))
+                                    .unwrap_or_default(),
                             });
                         }
                     }
@@ -257,45 +248,7 @@ impl IcaServices {
         &self,
         current: &crate::ica::connection::ConnectionState<Client>,
     ) -> Option<i64> {
-        self.expected_account.ready(current)
-    }
-
-    pub(super) fn update_rooms(
-        &self,
-        generation: u64,
-        rooms: &[all_rooms::Room],
-        full: bool,
-    ) -> Option<Vec<Room>> {
-        let mut snapshot = self.rooms.write().expect("外部插件房间锁被污染");
-        let current = self.connection().current();
-        if !current.open || current.generation != generation || (!full && snapshot.0 != generation)
-        {
-            return None;
-        }
-        let updated = rooms
-            .iter()
-            .map(|room| Room {
-                room_id: room.room_id,
-                room_name: room.room_name.clone(),
-                utime: room.utime,
-                unread_count: room.unread_count,
-                priority: room.priority,
-            })
-            .collect::<Vec<_>>();
-        *snapshot = (generation, updated.clone());
-        self.ready_account(&current).map(|_| updated)
-    }
-
-    pub(super) fn rooms(
-        &self,
-        current: &crate::ica::connection::ConnectionState<Client>,
-    ) -> Vec<Room> {
-        let snapshot = self.rooms.read().expect("外部插件房间锁被污染");
-        if snapshot.0 == current.generation && self.ready_account(current).is_some() {
-            snapshot.1.clone()
-        } else {
-            Vec::new()
-        }
+        self.context.expected_account.ready(current)
     }
 
     fn ready_generation(&self, generation: u64) -> Option<i64> {
@@ -320,23 +273,15 @@ impl IcaServices {
         current: &crate::ica::connection::ConnectionState<T>,
         candidate: MessageCandidate,
     ) -> Option<MessageCandidate> {
-        let allowed = self
-            .context
-            .config
-            .ica
-            .as_ref()
-            .is_none_or(|config| config.allows_room(candidate.room_id));
-        if !allowed {
-            return None;
-        }
+        self.context.builtin.permission.check_room(candidate.room_id).ok()?;
         // 候选来自过滤前的快照，不能用它抢先绑定尚未就绪的账号。
         (current.generation == candidate.connection_generation
-            && self.expected_account.ready(current) == Some(candidate.account))
+            && self.context.expected_account.ready(current) == Some(candidate.account))
         .then_some(candidate)
     }
 
     fn message_snapshot(&self, account: i64, value: &messages::NewMessage) -> NewMessage {
-        crate::builtin::message_snapshot(self.admin_list(), account, value)
+        crate::builtin::message_snapshot(&self.context.builtin.permission, account, value)
     }
 
     pub(super) fn join_request(
@@ -347,7 +292,7 @@ impl IcaServices {
         self.ready_generation(generation)?;
         if let Some(group_id) = request.group_id {
             let room_id = if group_id > 0 { -group_id } else { group_id };
-            if !self.context.config.ica().allows_room(room_id) {
+            if self.context.builtin.permission.check_room(room_id).is_err() {
                 return None;
             }
         }
@@ -378,7 +323,7 @@ impl IcaServices {
     ) -> Option<DeleteMessage> {
         self.ready_generation(generation)?;
         if let Some(room_id) = room_id
-            && !self.context.config.ica().allows_room(room_id)
+            && self.context.builtin.permission.check_room(room_id).is_err()
         {
             return None;
         }
@@ -396,7 +341,7 @@ impl IcaServices {
         patch: &Value,
     ) -> Option<MessageUpdated> {
         self.ready_generation(generation)?;
-        if !self.context.config.ica().allows_room(room_id) {
+        if self.context.builtin.permission.check_room(room_id).is_err() {
             return None;
         }
         Some(MessageUpdated {
@@ -414,30 +359,6 @@ impl IcaServices {
             .map_or(&[], |config| config.admin_list.as_slice())
     }
 
-    fn check_room(&self, room_id: i64) -> Result<(), String> {
-        if room_id == 0 {
-            return Err("房间 ID 不能为 0".into());
-        }
-        if !self.context.config.ica().allows_room(room_id) {
-            return Err("该房间不在宿主的 ICA 允许列表中".into());
-        }
-        Ok(())
-    }
-
-    fn current_client(&self, generation: Option<u64>) -> Result<(u64, i64, Client), String> {
-        let current = self.connection().current();
-        if generation.is_some_and(|generation| generation != current.generation) {
-            return Err("ICA 连接已换代，动作未发送".into());
-        }
-        let account = self
-            .ready_account(&current)
-            .ok_or_else(|| "ICA 连接未就绪或 QQ 账号不匹配".to_string())?;
-        current
-            .client
-            .map(|client| (current.generation, account, client))
-            .ok_or_else(|| "ICA 连接未就绪".into())
-    }
-
     fn decode_and_cache_query(
         &self,
         generation: u64,
@@ -445,25 +366,8 @@ impl IcaServices {
         room_id: i64,
         values: Vec<Value>,
     ) -> Result<Vec<NewMessage>, String> {
-        let messages = client::bridge::decode_query_messages(values, room_id, true)?;
-        {
-            let updates = self.connection().subscribe();
-            let current = updates.borrow();
-            if current.generation != generation || self.ready_account(&current) != Some(account) {
-                return Err("ICA 连接或账号已切换，丢弃查询结果".into());
-            }
-            self.context.update_ica(|status| {
-                let mut rooms = std::collections::HashMap::<i64, Vec<messages::Message>>::new();
-                for message in &messages {
-                    if message.room_id != 0 {
-                        rooms.entry(message.room_id).or_default().push(message.msg.clone());
-                    }
-                }
-                for (room, items) in rooms {
-                    status.store_loaded_messages(room, items, false);
-                }
-            });
-        }
+        let messages =
+            self.context.builtin.message.finish_query(generation, room_id, values, true)?;
         Ok(messages.iter().map(|message| self.message_snapshot(account, message)).collect())
     }
 }
@@ -481,9 +385,9 @@ impl IcaServices {
         HelloAck {
             client_id: self.context.client_id().to_owned(),
             connection: self.state(&current),
-            self_id: self.expected_account.get(),
+            self_id: self.context.expected_account.get(),
             admin_list: self.admin_list().to_vec(),
-            rooms: self.rooms(&current),
+            rooms: self.context.builtin.room.snapshot(Some(current.generation)).unwrap_or_default(),
             host_version: crate::VERSION.to_owned(),
             version_str: self.context.version_str(),
             ica_version: crate::ICA_VERSION.to_owned(),
@@ -497,120 +401,27 @@ impl HostServices for IcaServices {
         let _ = self.logger.try_send((id.to_owned(), level, message));
     }
     async fn send_message(&self, action: SendMessage) -> Result<(), String> {
-        validate_message(&action)?;
-        let (generation, _, _) = self.current_client(None)?;
-        self.check_room(action.room_id)?;
-        let reply = action
-            .reply_to
-            .map(|id| {
-                self.context
-                    .read_ica(|state| {
-                        state
-                            .loaded_messages
-                            .get_by_id(action.room_id, &id)
-                            .map(messages::Message::as_reply)
-                    })
-                    .ok_or_else(|| "引用消息不在目标房间的已加载缓存中".to_owned())
-            })
-            .transpose()?;
-        let mut message =
-            messages::SendMessage::new(action.text.unwrap_or_default(), action.room_id, reply);
-        let mut remaining = MAX_IMAGE_BYTES;
-        let sticker = action.images.first().is_some_and(|image| image.as_sticker);
-        for image in action.images {
-            if sticker != image.as_sticker {
-                return Err("同一条 ICA 消息中的图片必须使用一致的贴纸选项".into());
-            }
-            let (bytes, mime) = read_image(image, remaining).await?;
-            remaining -= bytes.len();
-            message.add_img(&bytes, &mime);
-        }
-        message.sticker = sticker;
-        let (_, _, socket) = self.current_client(Some(generation))?;
-        // 复用现有 Socket.IO 文本 / HTTP 媒体发送，成功只表示 Bridge 受理。
-        match tokio::time::timeout(
-            SEND_TIMEOUT,
-            client::send_message(&socket, &message, &self.context),
-        )
-        .await
-        {
-            Ok(true) => Ok(()),
-            Ok(false) => Err("Bridge 未受理消息".into()),
-            Err(_) => Err("发送消息超时，无法确认 Bridge 是否受理".into()),
-        }
+        self.context.builtin.message.send_message(action).await
     }
 
     async fn get_nt_pic_url(&self, file_id: String) -> Result<String, String> {
-        if file_id.trim().is_empty() {
-            return Err("文件 ID 不能为空".into());
-        }
-        let (generation, _, socket) = self.current_client(None)?;
-        // oicq Bridge 的第二个位置参数保留，oicq 通过 file_id 本身解析资源。
-        let url = client::get_nt_pic_url_by_file_id(&socket, &file_id, "").await?;
-        self.current_client(Some(generation))?;
-        Ok(url)
+        self.context.builtin.message.get_nt_pic_url(None, file_id, "").await
     }
 
     async fn set_group_ban(&self, room_id: i64, user_id: i64, duration: u64) -> Result<(), String> {
-        self.check_room(room_id)?;
-        if room_id > 0 {
-            return Err("不能在私聊中禁言用户".into());
-        }
-        if user_id <= 0 {
-            return Err("目标用户 ID 必须为正数".into());
-        }
-        if duration > client::GROUP_BAN_MAX_DURATION {
-            return Err(format!("禁言时长不能超过 {} 秒", client::GROUP_BAN_MAX_DURATION));
-        }
-        let (_, _, socket) = self.current_client(None)?;
-        if client::set_group_ban(&socket, room_id, user_id, duration).await {
-            Ok(())
-        } else {
-            Err("Bridge 未受理禁言请求".into())
-        }
+        self.context.builtin.room.set_group_ban(None, room_id, user_id, duration).await
     }
 
     async fn send_room_sign_in(&self, room_id: i64) -> Result<(), String> {
-        self.check_room(room_id)?;
-        if room_id > 0 {
-            return Err("不能向私聊发送签到信息".into());
-        }
-        if room_id == i64::MIN {
-            return Err("房间 ID 无效".into());
-        }
-        let (_, _, socket) = self.current_client(None)?;
-        if client::send_room_sign_in(&socket, room_id).await {
-            Ok(())
-        } else {
-            Err("Bridge 未受理签到请求".into())
-        }
+        self.context.builtin.room.send_room_sign_in(None, room_id).await
     }
 
     async fn delete_message(&self, room_id: i64, msg_id: String) -> Result<(), String> {
-        self.check_room(room_id)?;
-        if msg_id.trim().is_empty() {
-            return Err("消息 ID 不能为空".into());
-        }
-        let (_, _, socket) = self.current_client(None)?;
-        let message = messages::DeleteMessage::new(room_id, msg_id);
-        if client::delete_message(&socket, &message).await {
-            Ok(())
-        } else {
-            Err("Bridge 未受理撤回请求".into())
-        }
+        self.context.builtin.message.delete_message(None, room_id, msg_id).await
     }
 
     async fn send_poke(&self, room_id: i64, user_id: i64) -> Result<(), String> {
-        self.check_room(room_id)?;
-        if user_id <= 0 || room_id == i64::MIN {
-            return Err("戳一戳目标无效".into());
-        }
-        let (_, _, socket) = self.current_client(None)?;
-        if client::send_poke(&socket, room_id, user_id).await {
-            Ok(())
-        } else {
-            Err("Bridge 未受理戳一戳请求".into())
-        }
+        self.context.builtin.room.send_poke(None, room_id, user_id).await
     }
 
     async fn fetch_messages(
@@ -618,8 +429,8 @@ impl HostServices for IcaServices {
         room_id: i64,
         options: Option<Value>,
     ) -> Result<Vec<NewMessage>, String> {
-        self.check_room(room_id)?;
-        let (generation, account, socket) = self.current_client(None)?;
+        self.context.builtin.permission.check_room(room_id)?;
+        let (generation, account, socket) = self.context.builtin.permission.current_client(None)?;
         let values = client::bridge::fetch_messages(
             &socket,
             room_id,
@@ -639,11 +450,11 @@ impl HostServices for IcaServices {
         start_time: Option<i64>,
         end_time: Option<i64>,
     ) -> Result<Vec<NewMessage>, String> {
-        self.check_room(room_id)?;
+        self.context.builtin.permission.check_room(room_id)?;
         if keyword.is_empty() {
             return Err("搜索关键词不能为空".into());
         }
-        let (generation, account, socket) = self.current_client(None)?;
+        let (generation, account, socket) = self.context.builtin.permission.current_client(None)?;
         let values = client::bridge::search_messages(
             &socket,
             room_id,
@@ -663,50 +474,23 @@ impl HostServices for IcaServices {
     }
 
     async fn get_group_members(&self, room_id: i64) -> Result<Vec<GroupMember>, String> {
-        self.check_room(room_id)?;
-        if room_id >= 0 {
-            return Err("群成员查询只支持群聊房间".into());
-        }
-        let (generation, _, socket) = self.current_client(None)?;
-        let members = client::get_group_members(&socket, room_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.current_client(Some(generation))?;
-        Ok(members.into_iter().map(group_member_snapshot).collect())
+        self.context.builtin.room.members(None, room_id, false).await
     }
 
     async fn get_muted_group_members(&self, room_id: i64) -> Result<Vec<GroupMember>, String> {
-        self.check_room(room_id)?;
-        if room_id >= 0 {
-            return Err("群成员查询只支持群聊房间".into());
-        }
-        let (generation, _, socket) = self.current_client(None)?;
-        let members = client::get_muted_group_members(&socket, room_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.current_client(Some(generation))?;
-        Ok(members.into_iter().map(group_member_snapshot).collect())
+        self.context.builtin.room.members(None, room_id, true).await
     }
 
     async fn get_friends(&self) -> Result<Vec<Value>, String> {
-        let (generation, _, socket) = self.current_client(None)?;
-        let friends = client::bridge::get_friends(&socket, QUERY_TIMEOUT).await?;
-        self.current_client(Some(generation))?;
-        Ok(friends)
+        self.context.builtin.room.get_friends(None, QUERY_TIMEOUT).await
     }
 
     async fn get_groups(&self) -> Result<Vec<Value>, String> {
-        let (generation, _, socket) = self.current_client(None)?;
-        let groups = client::bridge::get_groups(&socket, QUERY_TIMEOUT).await?;
-        self.current_client(Some(generation))?;
-        Ok(groups)
+        self.context.builtin.room.get_groups(None, QUERY_TIMEOUT).await
     }
 
     async fn get_system_messages(&self) -> Result<Value, String> {
-        let (generation, _, socket) = self.current_client(None)?;
-        let messages = client::bridge::get_system_messages(&socket, QUERY_TIMEOUT).await?;
-        self.current_client(Some(generation))?;
-        Ok(messages)
+        self.context.builtin.room.get_system_messages(None, QUERY_TIMEOUT).await
     }
 
     async fn get_forward_messages(
@@ -717,7 +501,7 @@ impl HostServices for IcaServices {
         if res_id.trim().is_empty() {
             return Err("转发资源 ID 不能为空".into());
         }
-        let (generation, account, socket) = self.current_client(None)?;
+        let (generation, account, socket) = self.context.builtin.permission.current_client(None)?;
         let values = client::bridge::get_forward_messages(
             &socket,
             &res_id,
@@ -726,8 +510,7 @@ impl HostServices for IcaServices {
         )
         .await?;
         // 合并转发资源 room_id 为 0，不混入真实会话缓存。
-        let messages = client::bridge::decode_query_messages(values, 0, false)?;
-        self.current_client(Some(generation))?;
+        let messages = self.context.builtin.message.finish_query(generation, 0, values, false)?;
         Ok(messages.iter().map(|message| self.message_snapshot(account, message)).collect())
     }
 
@@ -738,11 +521,11 @@ impl HostServices for IcaServices {
         offset: usize,
         snapshot_time: Option<i64>,
     ) -> Result<Vec<NewMessage>, String> {
-        self.check_room(room_id)?;
+        self.context.builtin.permission.check_room(room_id)?;
         if sender_id <= 0 {
             return Err("目标发言人 ID 必须为正数".into());
         }
-        let (generation, account, socket) = self.current_client(None)?;
+        let (generation, account, socket) = self.context.builtin.permission.current_client(None)?;
         let values = client::bridge::fetch_messages_by_sender(
             &socket,
             room_id,
@@ -762,11 +545,11 @@ impl HostServices for IcaServices {
         before: usize,
         after: usize,
     ) -> Result<Vec<NewMessage>, String> {
-        self.check_room(room_id)?;
+        self.context.builtin.permission.check_room(room_id)?;
         if msg_id.trim().is_empty() {
             return Err("消息 ID 不能为空".into());
         }
-        let (generation, account, socket) = self.current_client(None)?;
+        let (generation, account, socket) = self.context.builtin.permission.current_client(None)?;
         let values = client::bridge::fetch_messages_around(
             &socket,
             room_id,
@@ -785,8 +568,8 @@ impl HostServices for IcaServices {
         offset: usize,
         end_time: Option<i64>,
     ) -> Result<Vec<NewMessage>, String> {
-        self.check_room(room_id)?;
-        let (generation, account, socket) = self.current_client(None)?;
+        self.context.builtin.permission.check_room(room_id)?;
+        let (generation, account, socket) = self.context.builtin.permission.current_client(None)?;
         let values =
             client::bridge::fetch_image_messages(&socket, room_id, offset, end_time, QUERY_TIMEOUT)
                 .await?;
@@ -807,19 +590,11 @@ impl HostServices for IcaServices {
         flag: String,
         accept: bool,
     ) -> Result<(), String> {
-        if !matches!(request_type.as_str(), "friend" | "group") || flag.trim().is_empty() {
-            return Err("申请类型必须为 friend/group，且 flag 不能为空".into());
-        }
-        let (_, _, socket) = self.current_client(None)?;
-        client::handle_request(&socket, &request_type, &flag, accept).await
+        self.context.builtin.room.handle_request(None, request_type, flag, accept).await
     }
 
     async fn report_read(&self, message_id: String) -> Result<(), String> {
-        if message_id.trim().is_empty() {
-            return Err("已读消息 ID 不能为空".into());
-        }
-        let (_, _, socket) = self.current_client(None)?;
-        client::report_read(&socket, &message_id).await
+        self.context.builtin.message.report_read(None, message_id).await
     }
 
     async fn send_merged_forward(
@@ -829,76 +604,12 @@ impl HostServices for IcaServices {
         dm: Option<bool>,
         origin: Option<i64>,
     ) -> Result<(), String> {
-        self.check_room(room_id)?;
-        client::bridge::validate_forward_nodes(&nodes, room_id)?;
-        let (_, _, socket) = self.current_client(None)?;
-        let args = vec![nodes, json!(dm.unwrap_or(room_id > 0)), json!(origin), json!(room_id)];
-        client::bridge::emit_event(&socket, "makeForward", args).await.map(|_| ())
+        self.context
+            .builtin
+            .message
+            .send_merged_forward(None, room_id, nodes, dm, origin)
+            .await
     }
-}
-
-fn group_member_snapshot(member: group_members::GroupMember) -> GroupMember {
-    GroupMember {
-        user_id: member.user_id,
-        nickname: member.nickname,
-        card: member.card,
-        remark: member.remark,
-        title: member.title,
-        level: member.level,
-        role: member.role,
-        shutup_time: member.shutup_time,
-    }
-}
-
-fn validate_message(message: &SendMessage) -> Result<(), String> {
-    if message.text.as_ref().is_none_or(String::is_empty) && message.images.is_empty() {
-        return Err("发送的消息必须包含文字或图片".into());
-    }
-    for image in &message.images {
-        let has_source = match (&image.path, &image.base64) {
-            (Some(path), None) => !path.as_os_str().is_empty(),
-            (None, Some(data)) => !data.is_empty(),
-            _ => false,
-        };
-        if !has_source || image.mime.trim().is_empty() {
-            return Err("图片必须包含 MIME，并且只能提供一个非空的 path 或 base64".into());
-        }
-    }
-    Ok(())
-}
-async fn read_image(image: Image, remaining: usize) -> Result<(Vec<u8>, String), String> {
-    if !image.mime.strip_prefix("image/").is_some_and(|subtype| {
-        !subtype.is_empty()
-            && subtype
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(&byte))
-    }) {
-        return Err("图片 MIME 必须为 image/*".into());
-    }
-    let data = match (image.path, image.base64) {
-        (Some(path), None) => {
-            if !path.is_absolute() {
-                return Err("图片 path 必须为本机绝对路径".into());
-            }
-            let metadata = tokio::fs::metadata(&path).await.map_err(|_| "无法访问图片文件")?;
-            if !metadata.is_file() || metadata.len() > remaining as u64 {
-                return Err("图片必须为普通文件，且图片总大小不能超过 32 MiB".into());
-            }
-            let file = tokio::fs::File::open(path).await.map_err(|_| "无法打开图片文件")?;
-            let mut data = Vec::new();
-            file.take(remaining as u64 + 1)
-                .read_to_end(&mut data)
-                .await
-                .map_err(|_| "无法读取图片文件")?;
-            data
-        }
-        (None, Some(encoded)) => STANDARD.decode(encoded).map_err(|_| "非法的 Base64 图片")?,
-        _ => return Err("图片必须且只能指定 path 或 base64".into()),
-    };
-    if data.is_empty() || data.len() > remaining {
-        return Err("图片不能为空，且图片总大小不能超过 32 MiB".into());
-    }
-    Ok((data, image.mime))
 }
 
 #[cfg(test)]
@@ -906,13 +617,13 @@ mod tests {
     use super::*;
     use crate::config::{BotConfig, IcaConfig};
 
-    fn test_services(allow_rooms: Option<Vec<i64>>) -> IcaServices {
+    fn test_services(allow_rooms: Option<Vec<i64>>, self_id: i64) -> IcaServices {
         let config = BotConfig {
             enable_ica: true,
             ica: Some(IcaConfig {
                 private_key: String::new(),
                 host: "http://127.0.0.1:1".into(),
-                self_id: 10001,
+                self_id,
                 notice_room: Vec::new(),
                 notice_start: false,
                 admin_list: Vec::new(),
@@ -927,12 +638,12 @@ mod tests {
             reqwest::Client::new(),
         )
         .unwrap();
-        IcaServices::new(context, ExpectedAccount::new(Some(10001)))
+        IcaServices::new(context)
     }
 
     #[tokio::test]
     async fn allow_rooms_and_input_validation_guard_new_actions() {
-        let services = test_services(Some(vec![-42]));
+        let services = test_services(Some(vec![-42]), 10001);
         for room_id in [0, -43] {
             assert!(services.set_group_ban(room_id, 20, 60).await.is_err());
             assert!(services.send_room_sign_in(room_id).await.is_err());
@@ -1029,7 +740,7 @@ mod tests {
             .unwrap();
             state.store_loaded_messages(-42, vec![cached], false);
         });
-        let services = IcaServices::new(context, ExpectedAccount::new(Some(10001)));
+        let services = IcaServices::new(context);
 
         let ack = services.hello_ack().await;
         assert_eq!(ack.host_version, crate::VERSION);
@@ -1089,7 +800,7 @@ mod tests {
         };
         assert!(services.message_candidate(&current, wrong_account.clone()).is_none());
 
-        let unbound = IcaServices::new(services.context.clone(), ExpectedAccount::new(None));
+        let unbound = test_services(None, 0);
         current.online = false;
         current.account = Some(wrong_account.account);
         assert!(unbound.message_candidate(&current, wrong_account).is_none());

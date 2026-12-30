@@ -130,6 +130,7 @@ fn build_client(
     host: &Arc<BotHost>,
     connection_generation: u64,
 ) -> ClientBuilder {
+    let state = (host.clone(), connection_generation);
     let disconnect_tx = signal_tx.clone();
     let authenticated_tx = signal_tx.clone();
     let auth_failed_tx = signal_tx.clone();
@@ -146,7 +147,7 @@ fn build_client(
         // 重连只由 start_ica 监督并创建新连接代，不能让库在旧代内部替换 socket。
         .reconnect(false)
         .reconnect_on_disconnect(false)
-        .on_any(crate::async_any_callback_with_state!(events::any_event, host))
+        .on_any(crate::async_any_callback_with_state!(events::any_event, state))
         .on(
             Event::Close,
             move |_payload: Payload, _client: Client| -> BoxFuture<'static, ()> {
@@ -189,7 +190,14 @@ fn build_client(
                 let is_handshake =
                     matches!(message_name, Some("authSucceed" | "authFailed" | "authRequired"));
                 if !is_handshake {
-                    events::bridge_event(&payload, &client, &host, "message").await;
+                    events::bridge_event(
+                        &payload,
+                        &client,
+                        &host,
+                        connection_generation,
+                        "message",
+                    )
+                    .await;
                 }
                 events::connect_callback(payload, client).await;
                 if let Some(signal) = signal {
@@ -214,118 +222,58 @@ fn build_client(
         )
         .on(
             "messageSuccess",
-            crate::async_callback_with_state!(events::success_message, host),
+            crate::async_callback_with_state!(events::success_message, state),
         )
-        .on("messageError", crate::async_callback_with_state!(events::failed_message, host))
-        .on(
-            "onlineData",
-            crate::async_callback_with_state!(
-                events::get_online_data,
-                (host.clone(), connection_generation)
-            ),
-        )
-        .on(
-            "setOnline",
-            crate::async_callback_with_state!(
-                events::set_online,
-                (host.clone(), connection_generation)
-            ),
-        )
-        .on(
-            "setOffline",
-            crate::async_callback_with_state!(
-                events::set_offline,
-                (host.clone(), connection_generation)
-            ),
-        )
-        .on("setShutUp", crate::async_callback_with_state!(events::set_shut_up, host))
-        .on(
-            "setAllRooms",
-            crate::async_callback_with_state!(
-                events::update_all_room,
-                (host.clone(), connection_generation)
-            ),
-        )
-        .on(
-            "updateRoom",
-            crate::async_callback_with_state!(
-                events::update_room,
-                (host.clone(), connection_generation)
-            ),
-        )
+        .on("messageError", crate::async_callback_with_state!(events::failed_message, state))
+        .on("onlineData", crate::async_callback_with_state!(events::get_online_data, state))
+        .on("setOnline", crate::async_callback_with_state!(events::set_online, state))
+        .on("setOffline", crate::async_callback_with_state!(events::set_offline, state))
+        .on("setShutUp", crate::async_callback_with_state!(events::set_shut_up, state))
+        .on("setAllRooms", crate::async_callback_with_state!(events::update_all_room, state))
+        .on("updateRoom", crate::async_callback_with_state!(events::update_room, state))
         .on(
             "setAllChatGroups",
-            crate::async_callback_with_state!(events::update_chat_groups, host),
+            crate::async_callback_with_state!(events::update_chat_groups, state),
         )
-        .on("syncRead", crate::async_callback_with_state!(events::sync_read, host))
-        .on(
-            "setMessages",
-            crate::async_callback_with_state!(
-                events::set_messages,
-                (host.clone(), connection_generation)
-            ),
-        )
-        .on(
-            "addMessage",
-            crate::async_callback_with_state!(
-                events::add_message,
-                (host.clone(), connection_generation)
-            ),
-        )
+        .on("syncRead", crate::async_callback_with_state!(events::sync_read, state))
+        .on("setMessages", crate::async_callback_with_state!(events::set_messages, state))
+        .on("addMessage", crate::async_callback_with_state!(events::add_message, state))
         .on(
             "deleteMessage",
-            crate::async_callback_with_state!(
-                events::delete_message,
-                (host.clone(), connection_generation)
-            ),
+            crate::async_callback_with_state!(events::delete_message, state),
         )
-        .on(
-            "renewMessage",
-            crate::async_callback_with_state!(
-                events::renew_message,
-                (host.clone(), connection_generation)
-            ),
-        )
+        .on("renewMessage", crate::async_callback_with_state!(events::renew_message, state))
         .on(
             "renewMessageURL",
-            crate::async_callback_with_state!(
-                events::renew_message_url,
-                (host.clone(), connection_generation)
-            ),
+            crate::async_callback_with_state!(events::renew_message_url, state),
         )
-        .on(
-            "sendAddRequest",
-            crate::async_callback_with_state!(
-                events::join_request,
-                (host.clone(), connection_generation)
-            ),
-        )
+        .on("sendAddRequest", crate::async_callback_with_state!(events::join_request, state))
         .on(
             "dbUpgradeProgress",
-            crate::async_callback_with_state!(events::database_upgrade_progress, host),
+            crate::async_callback_with_state!(events::database_upgrade_progress, state),
         )
-        .on("notifyError", crate::async_callback_with_state!(events::notify_error, host))
+        .on("notifyError", crate::async_callback_with_state!(events::notify_error, state))
         .on("fatal", move |payload: Payload, client: Client| -> BoxFuture<'static, ()> {
             let signal_tx = fatal_tx.clone();
             let host = fatal_host.clone();
             Box::pin(async move {
                 let summary = payload_summary(&payload);
-                events::fatal_error(payload, client, host).await;
+                events::fatal_error(payload, client, (host, connection_generation)).await;
                 let _ = signal_tx.send(ConnectionSignal::Fatal(summary));
             })
         })
-        .on("requestSetup", crate::async_callback_with_state!(events::request_setup, host))
-        .on("login-verify", crate::async_callback_with_state!(events::login_verify, host))
+        .on("requestSetup", crate::async_callback_with_state!(events::request_setup, state))
+        .on("login-verify", crate::async_callback_with_state!(events::login_verify, state))
         .on(
             "login-qrcodeLogin",
-            crate::async_callback_with_state!(events::login_qrcode, host),
+            crate::async_callback_with_state!(events::login_qrcode, state),
         )
         .on(
             "login-smsCodeVerify",
-            crate::async_callback_with_state!(events::login_sms_code, host),
+            crate::async_callback_with_state!(events::login_sms_code, state),
         )
-        .on("login-error", crate::async_callback_with_state!(events::login_error, host))
-        .on("login-slider", crate::async_callback_with_state!(events::login_slider, host))
+        .on("login-error", crate::async_callback_with_state!(events::login_error, state))
+        .on("login-slider", crate::async_callback_with_state!(events::login_slider, state))
         .on("login", crate::async_callback_with_state!(events::bridge_login, host))
 }
 
@@ -405,7 +353,19 @@ pub async fn start_ica(
 
         let notice_then_wait = async {
             if config.notice_start && !startup_notice_sent {
-                for room in config.notice_room.iter().filter(|id| config.allows_room(**id)) {
+                let mut updates = host.ica_connection().subscribe();
+                let _ = updates
+                    .wait_for(|current| {
+                        !current.open
+                            || current.generation != connection.generation
+                            || current.ready()
+                    })
+                    .await;
+                for room in config
+                    .notice_room
+                    .iter()
+                    .filter(|id| host.context.builtin.permission.check_room(**id).is_ok())
+                {
                     let startup_msg = crate::data_struct::ica::messages::SendMessage::new(
                         format!("{}\n启动成功", host.context.version_str()),
                         *room,
@@ -415,7 +375,7 @@ pub async fn start_ica(
                     // 一旦尝试发送就不重放；没有结果不能证明对端未执行。
                     startup_notice_sent = true;
                     if let Err(error) =
-                        socket.emit("sendMessage", serde_json::to_value(startup_msg).unwrap()).await
+                        host.context.builtin.message.send(connection.generation, &startup_msg).await
                     {
                         event!(Level::INFO, %error, "启动通知发送失败");
                     }

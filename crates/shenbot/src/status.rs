@@ -25,6 +25,8 @@ pub mod ica {
         pub loaded_messages: LoadedMessagesCache,
         /// 当前 Bot 实例的无效事件日志窗口，与聊天内容和缓存分开。
         pub event_diagnostics: EventDiagnostics,
+        /// 仅当本代 setAllRooms 完整提交后，才向插件发布房间快照。
+        pub(crate) rooms_generation: Option<u64>,
         /// 房间数据
         pub rooms: Vec<Room>,
         /// 当前房间完整快照，保留 users、下载设置等尚无 typed 字段的数据。
@@ -96,6 +98,10 @@ pub mod ica {
         pub fn update_online_status(&mut self, status: OnlineData) {
             if self.online_status.qqid > 0 && self.online_status.qqid != status.qqid {
                 self.clear_loaded_message_counts();
+                self.rooms_generation = None;
+                self.rooms.clear();
+                self.room_data.clear();
+                self.chat_groups.clear();
             }
             self.qq_login = status.online;
             self.online_status = status;

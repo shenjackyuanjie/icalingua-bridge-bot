@@ -122,11 +122,12 @@ pub async fn ica_new_message_py(
     host: &Arc<PluginHost>,
     message: &ica::messages::NewMessage,
     client: &Client,
+    generation: u64,
 ) {
     call_plugins(host, TaskType::IcaNewMessage, ica_func::NEW_MESSAGE, || {
         (
             class::ica::NewMessagePy::new(message, &host.context),
-            class::ica::IcaClientPy::new(client, host),
+            class::ica::IcaClientPy::new(client, host, generation),
         )
     })
     .await;
@@ -136,11 +137,12 @@ pub async fn ica_system_message_py(
     host: &Arc<PluginHost>,
     message: &ica::messages::NewMessage,
     client: &Client,
+    generation: u64,
 ) {
     call_plugins(host, TaskType::IcaSystemMessage, ica_func::SYSTEM_MESSAGE, || {
         (
             class::ica::NewMessagePy::new(message, &host.context),
-            class::ica::IcaClientPy::new(client, host),
+            class::ica::IcaClientPy::new(client, host, generation),
         )
     })
     .await;
@@ -150,18 +152,24 @@ pub async fn ica_delete_message_py(
     host: &Arc<PluginHost>,
     msg_id: ica::MessageId,
     client: &Client,
+    generation: u64,
 ) {
     call_plugins(host, TaskType::IcaDeleteMessage, ica_func::DELETE_MESSAGE, || {
-        (msg_id.clone(), class::ica::IcaClientPy::new(client, host))
+        (msg_id.clone(), class::ica::IcaClientPy::new(client, host, generation))
     })
     .await;
 }
 
-pub async fn ica_join_request_py(host: &Arc<PluginHost>, event: JoinRequestRoom, client: &Client) {
+pub async fn ica_join_request_py(
+    host: &Arc<PluginHost>,
+    event: JoinRequestRoom,
+    client: &Client,
+    generation: u64,
+) {
     call_plugins(host, TaskType::IcaJoinRequest, ica_func::JOIN_REQUEST, || {
         (
             class::ica::IcaJoinRequestPy::new(&event),
-            class::ica::IcaClientPy::new(client, host),
+            class::ica::IcaClientPy::new(client, host, generation),
         )
     })
     .await;
@@ -191,13 +199,14 @@ impl<'py> IntoPyObject<'py> for JsonHookValue {
 pub async fn ica_message_updated_py(
     host: &Arc<PluginHost>,
     client: &Client,
+    generation: u64,
     room_id: ica::RoomId,
     message_id: &str,
     patch: &Value,
 ) {
     call_plugins(host, TaskType::IcaMessageUpdated, "on_ica_message_updated", || {
         (
-            class::ica::IcaClientPy::new(client, host),
+            class::ica::IcaClientPy::new(client, host, generation),
             room_id,
             message_id.to_owned(),
             JsonHookValue(patch.clone()),
@@ -210,12 +219,13 @@ pub async fn ica_message_updated_py(
 pub async fn ica_bridge_event_py(
     host: &Arc<PluginHost>,
     client: &Client,
+    generation: u64,
     event: &str,
     args: Vec<Value>,
 ) {
     call_plugins(host, TaskType::IcaBridgeEvent, "on_ica_bridge_event", || {
         (
-            class::ica::IcaClientPy::new(client, host),
+            class::ica::IcaClientPy::new(client, host, generation),
             event.to_owned(),
             JsonHookValue(Value::Array(args.clone())),
         )
