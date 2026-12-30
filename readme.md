@@ -2,11 +2,9 @@
 
 这是 shenjack 使用 socketio 链接某些服务后端编写的 bot 框架
 
-## WARNING
+## 0.10 开发分支
 
-目前 shenbot 0.9 正在进行大规模的 python 插件重写
-插件 api 也有大规模修改
-请使用 tag 功能 的 0.8.2 版本自行编译老版本
+Bot、`ica-ext-sdk` 和 `shen-runtime` 在同一工作区。共享原生插件需要并排检出 `ica-plugin` 对应分支并整组构建；不要混装 0.9 动态库。见 [版本说明](news/0-10.md) 和 [插件接口](crates/ica-ext-sdk/README.md)。
 
 ## 相关链接
 
@@ -71,7 +69,7 @@ cargo run --release -- -c config.toml
 
 ## oicq Bridge 插件 API
 
-Bot 发布版本为 **0.9.8**，ICA 模块/API 版本为 **2.0.6**，Socket.IO 兼容协议为 **2.26.7**。协议以 Icalingua++ 独立 oicq Bridge 的实际实现为基准，ica-native 仅作为功能覆盖参考。
+Bot 开发版本为 **0.10.0**，ICA 模块/API 版本为 **2.0.6**，Socket.IO 兼容协议为 **2.26.10 / 2.26.9 / 2.26.7**。协议以 Icalingua++ 独立 oicq Bridge 的实际实现为基准，ica-native 仅作为功能覆盖参考。
 
 - 历史、关键词/发言人/上下文/图片查询返回可消费的 `NewMessage`，不回放新消息 hook。
 - 消息提供结构化附件、引用、完整规范化 JSON 与可选原始节点链；支持更新/撤回事件、合并转发、普通/群文件上传和 fileMgr 请求。
