@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::future::join_all;
-use ica_ext_sdk::{HostToPlugin, NewMessage, SharedAction};
+use ica_ext_sdk::{Event, SharedAction};
 
 use crate::config::{ExtConfig, ExtPluginConfig};
 
@@ -162,16 +162,9 @@ impl ExtPluginHost {
     }
 
     /// 投递 ICA 实时事件。握手、回执、停机控制不从此入口转发。
-    pub fn dispatch(&self, message: HostToPlugin) { self.dispatch_event(&message, false); }
-
-    /// 由 ICA 宿主显式分类；系统消息只走系统消息订阅。
-    pub fn dispatch_system_message(&self, message: NewMessage) {
-        self.dispatch_event(&HostToPlugin::NewMessage(message), true);
-    }
-
-    fn dispatch_event(&self, event: &HostToPlugin, system_message: bool) {
+    pub fn dispatch(&self, event: Event) {
         for instance in self.instances.values() {
-            instance.dispatch(event, system_message);
+            instance.dispatch(&event);
         }
     }
 

@@ -7,9 +7,9 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ica_ext_sdk::{
-    ConnectionState, DeleteMessage, GroupMember, HelloAck, HostStatus, HostToPlugin, Image,
-    JoinRequest, MessageCandidate, MessageFile, MessageUpdated, NewMessage, ReplyMessage, Room,
-    SendMessage, async_trait,
+    ConnectionState, DeleteMessage, Event, GroupMember, HelloAck, HostStatus, Image, JoinRequest,
+    MessageCandidate, MessageFile, MessageUpdated, NewMessage, ReplyMessage, Room, SendMessage,
+    async_trait,
 };
 use rust_socketio::asynchronous::Client;
 use serde_json::{Value, json};
@@ -121,24 +121,24 @@ impl ExternalBackend {
 
     pub(super) fn dispatch_message(&self, generation: u64, message: &messages::NewMessage) {
         if let Some(snapshot) = self.services.message(generation, message) {
-            if message.msg.system {
-                self.core.dispatch_system_message(snapshot);
+            self.core.dispatch(if message.msg.system {
+                Event::SharedSystem(snapshot)
             } else {
-                self.core.dispatch(HostToPlugin::NewMessage(snapshot));
-            }
+                Event::NewMessage(snapshot)
+            });
         }
     }
 
     pub(super) fn dispatch_message_candidate(&self, candidate: MessageCandidate) {
         let current = self.services.connection().current();
         if let Some(snapshot) = self.services.message_candidate(&current, candidate) {
-            self.core.dispatch(HostToPlugin::MessageCandidate(snapshot));
+            self.core.dispatch(Event::MessageCandidate(snapshot));
         }
     }
 
     pub(super) fn dispatch_rooms(&self, generation: u64, rooms: &[all_rooms::Room], full: bool) {
         if let Some(rooms) = self.services.update_rooms(generation, rooms, full) {
-            self.core.dispatch(HostToPlugin::RoomsUpdated { rooms });
+            self.core.dispatch(Event::RoomsUpdated { rooms });
         }
     }
 
@@ -148,13 +148,13 @@ impl ExternalBackend {
         request: &all_rooms::JoinRequestRoom,
     ) {
         if let Some(snapshot) = self.services.join_request(generation, request) {
-            self.core.dispatch(HostToPlugin::JoinRequest(snapshot));
+            self.core.dispatch(Event::JoinRequest(snapshot));
         }
     }
 
     pub(super) fn dispatch_delete(&self, generation: u64, room_id: Option<i64>, msg_id: &str) {
         if let Some(snapshot) = self.services.delete_message_event(generation, room_id, msg_id) {
-            self.core.dispatch(HostToPlugin::DeleteMessage(snapshot));
+            self.core.dispatch(Event::DeleteMessage(snapshot));
         }
     }
 
@@ -166,7 +166,7 @@ impl ExternalBackend {
         patch: &Value,
     ) {
         if let Some(snapshot) = self.services.message_updated(generation, room_id, msg_id, patch) {
-            self.core.dispatch(HostToPlugin::MessageUpdated(snapshot));
+            self.core.dispatch(Event::MessageUpdated(snapshot));
         }
     }
 }
@@ -224,9 +224,9 @@ impl IcaServices {
                             last.map_or(state.ready, |(generation, ready, _, _)| {
                                 generation != current.generation || ready != state.ready
                             });
-                        ext.dispatch(HostToPlugin::ConnectionState(state));
+                        ext.dispatch(Event::ConnectionState(state));
                         if rooms_changed {
-                            ext.dispatch(HostToPlugin::RoomsUpdated {
+                            ext.dispatch(Event::RoomsUpdated {
                                 rooms: services.rooms(&current),
                             });
                         }

@@ -1,6 +1,6 @@
 [package]
 name = "shenbot"
-version = "0.9.8"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.95"
 
@@ -30,6 +30,7 @@ tailchat = ["dep:rust_socketio", "dep:md-5", "dep:reqwest"]
 
 [dependencies]
 ica-ext-sdk = { path = "../ica-ext-sdk" }
+shen-runtime = { path = "../shen-runtime" }
 
 # ica
 base64 = { version = "0.23", optional = true }

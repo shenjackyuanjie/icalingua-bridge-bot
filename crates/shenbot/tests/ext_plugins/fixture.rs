@@ -40,7 +40,13 @@ pub async fn run_plugin(mode: String, directory: PathBuf) {
             ..Default::default()
         },
     };
-    run(manifest, Fixture { mode, directory }).await.expect("测试插件协议运行失败");
+    let fixture = Fixture { mode, directory };
+    let result = if fixture.mode == "shared" {
+        run(manifest, SharedFixture(fixture)).await
+    } else {
+        run(manifest, fixture).await
+    };
+    result.expect("测试插件协议运行失败");
 }
 
 struct Fixture {
@@ -62,21 +68,22 @@ async fn report_child(host: &HostClient, enabled: bool, result: Option<SharedRes
     .expect("上报共享状态");
 }
 
+struct SharedFixture(Fixture);
+
 #[async_trait]
-impl PluginHandler for Fixture {
-    fn shared_ids(&self) -> Vec<String> {
-        if self.mode == "shared" {
-            vec!["child".into()]
-        } else {
-            vec![]
+impl ica_ext_sdk::Session for SharedFixture {
+    fn shared_ids(&self) -> Vec<String> { vec!["child".into()] }
+    async fn start(&self, host: HostClient, _: HelloAck) { report_child(&host, false, None).await; }
+    async fn dispatch(&self, host: HostClient, event: ica_ext_sdk::Event) {
+        match event {
+            ica_ext_sdk::Event::SharedSystem(_) => emit(&host, "system").await,
+            other => self.0.on_event(host, other).await,
         }
     }
-
-    async fn on_shared_system(&self, host: HostClient, _message: NewMessage) {
-        emit(&host, "system").await;
+    async fn stop(&self, host: HostClient, shutdown: Shutdown) {
+        self.0.on_shutdown(host, shutdown).await;
     }
-
-    async fn on_shared_command(&self, host: HostClient, cmd: SharedCommand) {
+    async fn control(&self, host: HostClient, cmd: SharedCommand) {
         assert_eq!(cmd.id, "child");
         if cmd.action == SharedAction::Reload {
             // 不发回执，模拟管理操作在换代或关闭时仍未完成。
@@ -95,11 +102,11 @@ impl PluginHandler for Fixture {
         )
         .await;
     }
+}
 
+#[async_trait]
+impl PluginHandler for Fixture {
     async fn on_ready(&self, host: HostClient, ack: HelloAck) {
-        if self.mode == "shared" {
-            report_child(&host, false, None).await;
-        }
         if self.mode == "extended" {
             assert!(!ack.host_version.is_empty());
             assert_eq!(ack.connection.generation, 1);

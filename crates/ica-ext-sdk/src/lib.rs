@@ -5,12 +5,13 @@ use std::{error::Error, fmt, io, str};
 pub mod framing;
 pub mod protocol;
 mod runtime;
-pub mod utils;
 
 pub use async_trait::async_trait;
 pub use framing::{FrameReader, MAX_LINE_BYTES, encode_frame, read_frame, write_frame};
 pub use protocol::*;
-pub use runtime::{HostClient, PluginHandler, PluginManifest, run};
+pub use runtime::{
+    Event, HostClient, MAX_EVENTS, PluginHandler, PluginManifest, Session, Snapshots, run,
+};
 
 /// SDK 或动作错误。宿主拒绝与连接中断有不同的动作完成语义。
 #[derive(Debug)]

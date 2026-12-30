@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ica_ext_sdk::{
-    ConnectionState, DeleteMessage, GroupMember, HelloAck, HostStatus, HostToPlugin, JoinRequest,
+    ConnectionState, DeleteMessage, Event, GroupMember, HelloAck, HostStatus, JoinRequest,
     MessageCandidate, MessageUpdated, NewMessage, Room, SendMessage, async_trait,
 };
 use serde_json::{Value, json};
@@ -382,7 +382,7 @@ impl FixtureHost {
     }
 
     fn dispatch(&self, content: &str) {
-        self.host.dispatch(HostToPlugin::NewMessage(NewMessage {
+        self.host.dispatch(Event::NewMessage(NewMessage {
             room_id: ROOM_ID,
             msg_id: "fixture-message".into(),
             sender_id: 100,
@@ -502,7 +502,7 @@ async fn shared_control() {
     let host = fixture.host.clone();
     let child = || host.summaries().into_iter().find(|entry| entry.id == "child").unwrap();
     assert!(host.contains("child"));
-    host.dispatch_system_message(fixture_message("system", "/fixture ping"));
+    host.dispatch(Event::SharedSystem(fixture_message("system", "/fixture ping")));
     let pid = fixture.expect_message("system").await;
     assert_eq!(child().state, ExtPluginState::Stopped);
     host.enable("child").await.unwrap();
@@ -605,7 +605,7 @@ async fn crash_backoff_and_circuit_breaker() {
 async fn extended_events_and_actions() {
     let mut fixture = FixtureHost::new("extended", ReloadMode::Serial).await;
     fixture.assert_generation(1);
-    fixture.host.dispatch(HostToPlugin::JoinRequest(JoinRequest {
+    fixture.host.dispatch(Event::JoinRequest(JoinRequest {
         comment: String::new(),
         group_id: Some(42),
         group_name: "测试群".into(),
@@ -624,20 +624,20 @@ async fn extended_events_and_actions() {
     }));
     fixture.expect_message("join:req-1").await;
 
-    fixture.host.dispatch(HostToPlugin::DeleteMessage(DeleteMessage {
+    fixture.host.dispatch(Event::DeleteMessage(DeleteMessage {
         room_id: Some(ROOM_ID),
         msg_id: "del-1".into(),
     }));
     fixture.expect_message("delete:del-1").await;
 
-    fixture.host.dispatch(HostToPlugin::MessageUpdated(MessageUpdated {
+    fixture.host.dispatch(Event::MessageUpdated(MessageUpdated {
         room_id: ROOM_ID,
         msg_id: "upd-1".into(),
         patch: json!({"content": "new"}),
     }));
     fixture.expect_message("update:upd-1").await;
 
-    fixture.host.dispatch(HostToPlugin::MessageCandidate(MessageCandidate {
+    fixture.host.dispatch(Event::MessageCandidate(MessageCandidate {
         version: 1,
         connection_generation: 1,
         account: 10001,

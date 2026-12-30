@@ -7,26 +7,24 @@ ica-bot 原生外部进程插件 SDK。运行 `cargo build -p ica-ext-sdk --exam
 - 实现 `PluginHandler`，并用 `run(manifest, handler).await` 启动；每个进程只运行一次。标准输出专用于 NDJSON；结构化日志可通过 `HostClient::{try_log, debug, info, warn, error}` 发送单向 `log` 帧交由宿主按对应级别原样记录（保留多行换行与 ANSI 转义符，单条上限 64 KiB），启动前与异常退路仍写入标准错误（宿主按行清洗）。
 - `on_ready` 接收握手快照（含 `host_version`、`version_str`、`ica_version`、`startup_time_ms`、`connection.generation` 与房间列表），可以发动作。它完成后才派发普通事件。事件回调可以并发，不能依赖回调的完成顺序。SDK 最多缓存或并发运行 32 个业务事件；满时丢弃新业务事件并在 stderr 提示一次，回执和停机指令照常处理。
 - `HostClient` 可以克隆；每个动作等待自己的回执。独立模式不自动超时或重发；本地取消等待、超时或 `SdkError::Closed` 都不能证明宿主没有执行。`SdkError::Rejected` 表示宿主明确返回失败回执。
-- 收到 `shutdown` 后不再派发新事件，立即与已开始的回调并行执行 `on_shutdown`。宽限期内双方继续交换动作与回执。若插件自行派生后台任务，应在 `on_shutdown` 里等待它们；SDK 等待已跟踪回调结束或宽限到期。
+- 收到 `shutdown` 后不再派发新事件，清理托管任务后与尚未完成的回调并行执行 `on_shutdown`。宽限期内双方继续交换动作与回执。若插件自行派生后台任务，应在 `on_shutdown` 里等待它们；SDK 等待已跟踪回调结束或宽限到期。
 
-## 可选：共享子插件
+## 0.10：会话与业务实例
 
-`PluginHandler::shared_ids()` 默认空，仅共享宿主覆盖。宿主进程在 `on_ready` 为每次挂载创建 `HostClient::scoped`，通过 `startup_error` 判断初始化结果；`on_shared_command` 接收管理命令，根端使用 `shared_report` 回传全量快照和操作结果。系统消息使用 `on_shared_system`。子端拿不到根端权限。
-
-子实例 `revoke()` 后所有克隆同时失效，撤销未完成等待，不撤回已发动作。子端出站等位限制 30 秒、发送后等待回执限制 180 秒；超时按 Closed 处理，不自动重发。连接与房间快照按序分发；不要把业务事件与连接状态视为一个事务。
-
-共享的 `CargoUpgrade` 在 `native-plugins` 工作目录调用清单所在发布目录中的 `shenctl[.exe] build <固定单元> --output-dir <部署目录>`，由子单元的 `allow_self_reload` 控制。只使用绝对路径，不从 PATH 查找该工具；缺失时在拉取源码前拒绝。正常路径不会重启整个进程。独立进程仍按下文处理。
+- `PluginHandler` 只表示业务实例。`on_event` 默认按事件类型调用原回调；覆盖它会接管整条分发路径。独立插件仍通过 `run` 启动，SDK 自动将它适配为一个 `Session`。
+- `Session` 是进程端点。多插件宿主实现 `shared_ids`、`start`、`dispatch`、`control`、`stop`；原 `on_shared_command` 迁到 `control`。控制、回执和关机不作为业务事件分发。
+- Bot 和 `shen-runtime` 使用 `Subscribe::accepts`。系统消息单独匹配 `system_messages`；独立插件仍收到 v1 `new_message`，共享路由使用 `Event::SharedSystem`，匹配后默认交给业务 `on_message`。
+- 一次挂载一个 `HostClient::scoped`。`host.spawn(future)?` 注册可直接取消的循环或定时任务，退出时先停止接纳并取消、等待，再调用 `on_shutdown`；不要用它承载必须提交的事务。显式 `revoke()` 立即关闭全部克隆的动作权限并请求取消，不等待任务结束。裸 `tokio::spawn` 不受此管理。
+- 子端等位限制 30 秒、发送后等待回执限制 180 秒。撤销不撤回已发动作，超时按 Closed 处理，不自动重发。连接和房间快照按序合并，不能与业务事件视为同一事务。
 
 ## 可选：管理员构建并热重载
+
+SDK 不再调用 Cargo、Git 或选择部署目录。插件市场的 `ext-common` 提供命令鉴权与回复，`shenctl` 库负责互斥、预检和构建。共享部署调用受信目录的 `shenctl[.exe] build <固定单元> --output-dir <目录>`，不查询 PATH。缺少工具或未开启共享子单元自重载时拒绝更新。
 
 在插件原有的房间、停机检查之后，业务解析之前调用。清单要启用 `allow_self_reload = true`，`working_dir` 指向受信任的本地源码工作区，`binary` 指向该工作区的 `target/release/<包名>`（Windows 为 `.exe`）。插件应订阅对应命令。
 
 ```rust,ignore
-const UPGRADE: ica_ext_sdk::utils::CargoUpgrade = ica_ext_sdk::utils::CargoUpgrade {
-    command: "/demo",
-    package: env!("CARGO_PKG_NAME"),
-    workspace: ".",
-};
+const UPGRADE: ext_common::Upgrade = ext_common::upgrade!("/demo");
 if UPGRADE.handle(&host, &msg).await {
     return;
 }

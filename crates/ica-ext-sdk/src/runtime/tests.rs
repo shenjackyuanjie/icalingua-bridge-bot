@@ -10,8 +10,12 @@ use tokio::{
     time::timeout,
 };
 
+use super::stdio::{CloseClient, OUTBOX_CAPACITY, drive};
 use super::*;
+use crate::{FrameReader, SharedResult};
 use crate::{SharedAction, SharedEntry, ShutdownReason, write_frame};
+use std::{pin::Pin, task::Poll};
+use tokio::io::BufReader;
 
 struct Harness {
     stdin: WriteHalf<DuplexStream>,
@@ -20,7 +24,7 @@ struct Harness {
 }
 
 impl Harness {
-    fn start(handler: impl PluginHandler) -> Self {
+    fn start(handler: impl Session) -> Self {
         let (plugin, host_io) = duplex(8192);
         let (input, mut output) = split(plugin);
         let (reader, stdin) = split(host_io);
@@ -139,15 +143,52 @@ async fn echo(host: &HostClient, to: Option<String>, text: String) {
     .unwrap();
 }
 
+#[tokio::test]
+async fn background_tasks_are_cancelled_per_generation_and_cannot_restart() {
+    let (root, _) = HostClient::channel(1);
+    let old = root.scoped("a".into(), None);
+    let new = root.scoped("a".into(), None);
+    let (a, mut old_alive) = oneshot::channel::<()>();
+    let (b, mut new_alive) = oneshot::channel::<()>();
+    old.spawn(async move {
+        let _alive = a;
+        std::future::pending::<()>().await;
+    })
+    .unwrap();
+    new.spawn(async move {
+        let _alive = b;
+        std::future::pending::<()>().await;
+    })
+    .unwrap();
+    old.clone().revoke();
+    assert!(
+        timeout(Duration::from_secs(2), &mut old_alive)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(matches!(
+        new_alive.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(old.spawn(async {}), Err(SdkError::Closed)));
+    new.stop_tasks().await;
+    assert!(matches!(
+        new_alive.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
+    assert!(matches!(new.spawn(async {}), Err(SdkError::Closed)));
+}
+
 struct SharedHandler;
 
 #[async_trait::async_trait]
-impl PluginHandler for SharedHandler {
+impl Session for SharedHandler {
     fn shared_ids(&self) -> Vec<String> {
         vec!["a".into()]
     }
 
-    async fn on_shared_command(&self, host: HostClient, cmd: SharedCommand) {
+    async fn control(&self, host: HostClient, cmd: SharedCommand) {
         let enabled = cmd.action == SharedAction::Enable;
         // 命令的完成依赖宿主回执，不能在读取循环内等待。
         host.report_read(cmd.id.clone()).await.unwrap();
@@ -169,18 +210,20 @@ impl PluginHandler for SharedHandler {
         .unwrap();
     }
 
-    async fn on_shared_system(&self, host: HostClient, message: NewMessage) {
-        echo(&host, Some(message.msg_id), "system".into()).await;
-    }
-
-    async fn on_connection_state(&self, host: HostClient, state: ConnectionState) {
-        host.report_read(if state.online { "online" } else { "offline" })
-            .await
-            .unwrap();
-    }
-
-    async fn on_rooms_updated(&self, host: HostClient, rooms: Vec<Room>) {
-        host.report_read(rooms[0].room_name.clone()).await.unwrap();
+    async fn dispatch(&self, host: HostClient, event: Event) {
+        match event {
+            Event::SharedSystem(message) => {
+                echo(&host, Some(message.msg_id), "system".into()).await
+            }
+            Event::ConnectionState(state) => host
+                .report_read(if state.online { "online" } else { "offline" })
+                .await
+                .unwrap(),
+            Event::RoomsUpdated { rooms } => {
+                host.report_read(rooms[0].room_name.clone()).await.unwrap()
+            }
+            _ => panic!("意外事件"),
+        }
     }
 }
 
@@ -392,49 +435,6 @@ async fn scoped_reload_and_reports_cannot_target_the_root() {
         Err(SdkError::Closed)
     ));
     assert!(outbox.is_empty());
-}
-
-struct UpgradeHandler;
-
-#[async_trait::async_trait]
-impl PluginHandler for UpgradeHandler {
-    async fn on_message(&self, host: HostClient, msg: NewMessage) {
-        let upgrade = crate::utils::CargoUpgrade {
-            command: "/test",
-            package: "fixture",
-            workspace: "missing-upgrade-workspace",
-        };
-        if !upgrade.handle(&host, &msg).await {
-            echo(&host, Some(msg.msg_id), "business".into()).await;
-        }
-    }
-}
-
-#[tokio::test]
-async fn upgrade_requires_host_admin_and_rejects_extra_arguments_before_build() {
-    let mut io = Harness::start(UpgradeHandler);
-    io.handshake().await;
-    // 即使是群主，也不能用群身份代替宿主授权。无效参数不得透传给 git。
-    for (command, admin, expected) in [
-        ("/test upgrade git", false, "宿主管理员"),
-        ("/test upgrade git --force", true, "用法"),
-        ("/test upgrade", true, "工作区"),
-    ] {
-        io.send(json!({
-            "type":"new_message", "room_id":-1, "msg_id":"upgrade", "sender_id":2,
-            "sender_name":"test", "role":"owner", "content":command, "time_ms":10,
-            "is_from_self":false, "is_admin":admin, "is_reply":false, "files":[]
-        }))
-        .await;
-        let reply = io.recv().await;
-        assert_eq!(reply["type"], "send_message");
-        assert_eq!(reply["reply_to"], "upgrade");
-        assert!(reply["text"].as_str().unwrap().contains(expected));
-        io.reply(&reply, Value::Null).await;
-    }
-    io.send(json!({"type":"shutdown", "reason":"host_exit", "grace_ms":1000}))
-        .await;
-    io.finish().await;
 }
 
 struct Concurrent {

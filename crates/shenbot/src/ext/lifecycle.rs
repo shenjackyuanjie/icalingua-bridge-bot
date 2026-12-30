@@ -152,19 +152,17 @@ impl Instance {
         }
     }
 
-    pub(super) fn dispatch(&self, event: &HostToPlugin, system_message: bool) {
+    pub(super) fn dispatch(&self, event: &ica_ext_sdk::Event) {
         let state = self.state();
         let Some(active) = state.active.as_ref() else {
             return;
         };
-        if self.is_closing() || !subscribed(&active.subscribe, event, system_message) {
+        if self.is_closing() || !active.subscribe.accepts(event) {
             return;
         }
         let event = match event {
-            HostToPlugin::NewMessage(message)
-                if system_message && !self.shared_ids().is_empty() =>
-            {
-                &HostToPlugin::SharedSystem(message.clone())
+            ica_ext_sdk::Event::SharedSystem(message) if self.shared_ids().is_empty() => {
+                &ica_ext_sdk::Event::NewMessage(message.clone())
             }
             _ => event,
         };
@@ -350,7 +348,7 @@ impl Instance {
         process: PluginProcess,
         hello: Hello,
         diagnostic: Option<String>,
-    ) {
+    ) -> Option<Arc<Running>> {
         let generation = candidate.generation;
         let (force, force_rx) = watch::channel(false);
         let (finished_tx, finished) = watch::channel(false);
@@ -363,16 +361,16 @@ impl Instance {
             force,
             finished,
         });
-        {
+        let previous = {
             // 与 dispatch 使用同一把锁：切换后不再向旧代提交新事件。
             let mut state = self.state();
             state.name = Some(hello.name);
             state.version = Some(hello.version);
             state.shared = Default::default();
-            state.active = Some(running);
             state.phase = ExtPluginState::Active;
             state.last_error = diagnostic;
-        }
+            state.active.replace(running)
+        };
         tokio::spawn(supervisor::run(Monitor {
             id: self.config.id.clone(),
             generation,
@@ -385,6 +383,7 @@ impl Instance {
             write_timeout: self.handshake_timeout,
         }));
         tracing::info!(plugin_id = %self.config.id, generation, "外部插件已就绪");
+        previous
     }
 
     async fn start(
@@ -417,57 +416,68 @@ impl Instance {
     }
 
     async fn reload_locked(self: &Arc<Self>) -> Result<(), ExtPluginError> {
-        let old = {
+        let active = {
             let state = self.state();
             if !state.enabled {
                 return Err(ExtPluginError::new("外部插件未启用"));
             }
-            state.active.clone()
+            state.active.is_some()
         };
-        let Some(old) = old else {
+        if !active {
             return self.start(None).await;
-        };
+        }
         let candidate = self.prepare().await.inspect_err(|error| {
             self.state().last_error = Some(error.to_string());
         })?;
-        let serial = matches!(self.config.reload_mode, ReloadMode::Serial);
-        if serial {
-            self.state().take_route();
-            self.drain(&old, ShutdownReason::Reload).await;
-            self.state().phase = ExtPluginState::Starting;
-        }
-        match self.handshake(&candidate).await {
+        shen_runtime::switch::replace(
+            &mut self.clone(),
+            self.config.reload_mode == ReloadMode::Serial,
+            |instance| {
+                Box::pin(async move {
+                    let old = instance.state().take_route().expect("管理操作独占活动代");
+                    instance.drain(&old, ShutdownReason::Reload).await;
+                    instance.state().phase = ExtPluginState::Starting;
+                    Ok(Some(old.candidate.clone()))
+                })
+            },
+            |instance| {
+                Box::pin(async move {
+                    let (process, hello) = instance.handshake(&candidate).await?;
+                    Ok(instance.activate(candidate, process, hello, None))
+                })
+            },
+            |instance, old| {
+                Box::pin(async move {
+                    instance.drain(&old, ShutdownReason::Reload).await;
+                    Ok(())
+                })
+            },
+            |instance, fallback, error| Box::pin(instance.rollback(fallback, error)),
+        )
+        .await
+        .inspect_err(|error| self.state().last_error = Some(error.to_string()))
+    }
+
+    async fn rollback(
+        self: &Arc<Self>,
+        fallback: Candidate,
+        error: ExtPluginError,
+    ) -> ExtPluginError {
+        match self.handshake(&fallback).await {
             Ok((process, hello)) => {
-                self.activate(candidate, process, hello, None);
-                if !serial {
-                    self.drain(&old, ShutdownReason::Reload).await;
-                }
-                Ok(())
+                let error = ExtPluginError::new(format!(
+                    "重载失败，已回滚到第 {} 代：{error}",
+                    fallback.generation
+                ));
+                tracing::warn!(plugin_id = %self.config.id, %error);
+                self.activate(fallback, process, hello, Some(error.to_string()));
+                error
             }
-            Err(error) if !serial => {
-                self.state().last_error = Some(error.to_string());
-                Err(error)
-            }
-            Err(error) => {
-                let fallback = old.candidate.clone();
-                match self.handshake(&fallback).await {
-                    Ok((process, hello)) => {
-                        let error = ExtPluginError::new(format!(
-                            "重载失败，已回滚到第 {} 代：{error}",
-                            fallback.generation
-                        ));
-                        tracing::warn!(plugin_id = %self.config.id, %error);
-                        self.activate(fallback, process, hello, Some(error.to_string()));
-                        Err(error)
-                    }
-                    Err(rollback_error) => {
-                        let error = ExtPluginError::new(format!(
-                            "重载失败：{error}；回滚失败：{rollback_error}"
-                        ));
-                        self.record_failure(&error, Some(fallback));
-                        Err(error)
-                    }
-                }
+            Err(rollback_error) => {
+                let error =
+                    ExtPluginError::new(format!("重载失败：{error}；回滚失败：{rollback_error}"));
+                self.record_failure(&error, Some(fallback));
+                error
             }
         }
     }
@@ -565,26 +575,6 @@ impl State {
     }
 }
 
-fn subscribed(subscribe: &Subscribe, event: &HostToPlugin, system_message: bool) -> bool {
-    match event {
-        HostToPlugin::NewMessage(_) if system_message => subscribe.system_messages,
-        HostToPlugin::NewMessage(message) => {
-            subscribe.all_messages
-                || subscribe
-                    .commands
-                    .iter()
-                    .any(|prefix| !prefix.is_empty() && message.content.starts_with(prefix))
-        }
-        HostToPlugin::MessageCandidate(_) => subscribe.message_candidates,
-        HostToPlugin::ConnectionState(_) => subscribe.connection_events,
-        HostToPlugin::RoomsUpdated { .. } => subscribe.rooms_events,
-        HostToPlugin::JoinRequest(_) => subscribe.join_requests,
-        HostToPlugin::DeleteMessage(_) => subscribe.delete_messages,
-        HostToPlugin::MessageUpdated(_) => subscribe.message_updates,
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,7 +609,7 @@ mod tests {
         use ica_ext_sdk::{DeleteMessage, JoinRequest, MessageCandidate, MessageUpdated};
         use serde_json::json;
 
-        let candidate = HostToPlugin::MessageCandidate(MessageCandidate {
+        let candidate = ica_ext_sdk::Event::MessageCandidate(MessageCandidate {
             version: 1,
             connection_generation: 2,
             account: 10001,
@@ -634,7 +624,7 @@ mod tests {
             unsupported: false,
         });
 
-        let join = HostToPlugin::JoinRequest(JoinRequest {
+        let join = ica_ext_sdk::Event::JoinRequest(JoinRequest {
             comment: String::new(),
             group_id: Some(42),
             group_name: "群".into(),
@@ -651,21 +641,21 @@ mod tests {
             age: None,
             sex: None,
         });
-        let delete = HostToPlugin::DeleteMessage(DeleteMessage {
+        let delete = ica_ext_sdk::Event::DeleteMessage(DeleteMessage {
             room_id: Some(-42),
             msg_id: "m1".into(),
         });
-        let update = HostToPlugin::MessageUpdated(MessageUpdated {
+        let update = ica_ext_sdk::Event::MessageUpdated(MessageUpdated {
             room_id: -42,
             msg_id: "m1".into(),
             patch: json!({"content": "edited"}),
         });
 
         let default_sub = Subscribe::default();
-        assert!(!subscribed(&default_sub, &candidate, false));
-        assert!(!subscribed(&default_sub, &join, false));
-        assert!(!subscribed(&default_sub, &delete, false));
-        assert!(!subscribed(&default_sub, &update, false));
+        assert!(!default_sub.accepts(&candidate));
+        assert!(!default_sub.accepts(&join));
+        assert!(!default_sub.accepts(&delete));
+        assert!(!default_sub.accepts(&update));
 
         let enabled = Subscribe {
             message_candidates: true,
@@ -674,9 +664,9 @@ mod tests {
             message_updates: true,
             ..Subscribe::default()
         };
-        assert!(subscribed(&enabled, &candidate, false));
-        assert!(subscribed(&enabled, &join, false));
-        assert!(subscribed(&enabled, &delete, false));
-        assert!(subscribed(&enabled, &update, false));
+        assert!(enabled.accepts(&candidate));
+        assert!(enabled.accepts(&join));
+        assert!(enabled.accepts(&delete));
+        assert!(enabled.accepts(&update));
     }
 }

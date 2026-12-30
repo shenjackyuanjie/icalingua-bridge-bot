@@ -250,7 +250,7 @@ impl PluginStdin {
     }
 
     /// 尝试入队；队列满时立即返回 WouldBlock，成功不表示已写入。
-    pub(super) fn try_send(&self, message: &HostToPlugin) -> io::Result<()> {
+    pub(super) fn try_send(&self, message: &impl serde::Serialize) -> io::Result<()> {
         let slot = self.0.try_reserve().map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => {
                 io::Error::new(io::ErrorKind::WouldBlock, "插件 stdin 队列已满")
