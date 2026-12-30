@@ -2,6 +2,7 @@
 
 use std::{error::Error, fmt, io, str};
 
+pub mod commands;
 pub mod framing;
 pub mod protocol;
 mod runtime;
