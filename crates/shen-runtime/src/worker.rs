@@ -57,11 +57,6 @@ impl Worker {
             let outcome = self.execute(request.action, &tx).await;
             if let Some(reply) = request.reply {
                 let _ = reply.send(outcome);
-            } else {
-                tokio::select! {
-                    _ = stop.wait_for(Option::is_some) => break,
-                    _ = self.core.report(&self.host, None) => {}
-                }
             }
         }
         let shutdown = (*stop.borrow()).expect("宿主已广播停机");

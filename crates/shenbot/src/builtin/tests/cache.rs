@@ -36,7 +36,7 @@ fn loaded_pages_merge_by_id_and_keep_rooms_and_latest_limit_isolated() {
     );
     assert_eq!(cache.get(-1, 2)[0].content, "已更新");
     assert!(cache.get(-1, 0).is_empty());
-    assert_eq!(cache.counts().get(&-1), Some(&3));
+    assert_eq!(cache.count_for(-1), 3);
 }
 
 #[test]
@@ -88,7 +88,7 @@ fn deletion_is_shared_across_wire_events_and_stale_history_cannot_revive_it() {
     assert!(cache.get(-2, 1)[0].deleted);
 
     cache.clear();
-    assert!(cache.counts().is_empty());
+    assert_eq!(cache.count(), 0);
     assert!(cache.mark_deleted("deleted"));
 }
 
@@ -117,7 +117,7 @@ fn partial_updates_preserve_other_media_and_bad_patch_leaves_cached_message_inta
     assert!(cache.patch(-1, "media", &json!({"files":true})).is_err());
     assert_eq!(cache.get(-1, 1)[0].to_bridge_value(), before);
     assert!(!cache.patch(-1, "not-loaded", &json!({"content":"不造占位"})).unwrap());
-    assert_eq!(cache.counts().get(&-1), Some(&1));
+    assert_eq!(cache.count_for(-1), 1);
 }
 
 #[test]

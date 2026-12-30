@@ -8,7 +8,6 @@ pub mod connection;
 pub mod event_diagnostics;
 pub mod event_state;
 pub mod events;
-pub mod message_cache;
 
 use std::time::{Duration, Instant};
 
@@ -259,7 +258,13 @@ fn build_client(
             crate::async_callback_with_state!(events::update_chat_groups, host),
         )
         .on("syncRead", crate::async_callback_with_state!(events::sync_read, host))
-        .on("setMessages", crate::async_callback_with_state!(events::set_messages, host))
+        .on(
+            "setMessages",
+            crate::async_callback_with_state!(
+                events::set_messages,
+                (host.clone(), connection_generation)
+            ),
+        )
         .on(
             "addMessage",
             crate::async_callback_with_state!(

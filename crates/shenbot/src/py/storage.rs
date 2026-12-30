@@ -384,13 +384,16 @@ async fn scan(
                 _ => {}
             }
         } else if path.is_file() {
-            // 冲突脚本在外部后端占用 ID 期间只告警一次；文件变化或 ID 释放后才重新尝试。
+            // 冲突脚本在其他后端占用 ID 期间只告警一次；文件变化或 ID 释放后才重新尝试。
             // 先克隆再判断，避免锁守卫跨到下面的 remove 而导致 tokio 互斥锁自锁。
             let blocked = host.storage.lock().await.blocked.get(path).cloned();
             if let Some((blocked_id, blocked_hash)) = blocked {
                 if let Ok(content) = std::fs::read(path)
                     && blake3::hash(&content) == blocked_hash
-                    && host.registry.owner(&blocked_id) == Some(PluginKind::Ext)
+                    && matches!(
+                        host.registry.owner(&blocked_id),
+                        Some(PluginKind::Ext | PluginKind::Builtin)
+                    )
                 {
                     continue;
                 }

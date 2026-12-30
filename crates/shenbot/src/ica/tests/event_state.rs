@@ -62,11 +62,11 @@ fn history_batches_skip_bad_entries_merge_loaded_pages_and_do_not_create_realtim
     let batch = set_messages(
         &mut status,
         &json!({"roomId":-1,"messages":[
-        message("old",1), {"_id":true}, message("middle",2), message("live",3)]}),
+        message("old",1), {"_id":true}, {"_id":"other","roomId":-2}, message("middle",2), message("live",3)]}),
     )
     .unwrap();
     assert_eq!(batch.accepted, 3);
-    assert_eq!(batch.rejected, 1);
+    assert_eq!(batch.rejected, 2);
     assert_eq!(batch.cached, 3);
     let loaded = status.get_loaded_messages(-1, 10);
     assert_eq!(

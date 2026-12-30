@@ -27,23 +27,17 @@ impl Services {
 pub(super) type Lookup = Arc<dyn Fn() -> Vec<(String, Arc<Services>)> + Send + Sync>;
 
 impl HostClient {
-    /// 按清单顺序读取活动服务快照。停用、连接到独立进程或作用域失效时不返回相应服务。
+    /// 按清单顺序读取活动服务快照。停用、作用域失效时不返回相应服务。
     /// 不在路由锁内调用业务实现；取得的 Arc 允许本次调用自然结束，跨事件须重新查询。
     pub fn services<T: Send + Sync + 'static>(&self) -> Vec<(String, Arc<T>)> {
         let Some(lookup) = self.scope.as_ref().and_then(|scope| scope.lookup.as_ref()) else {
             return Vec::new();
         };
-        if self
-            .check_open(&self.inner.pending.lock().unwrap())
-            .is_err()
-        {
+        if self.check_open().is_err() {
             return Vec::new();
         }
         let exports = lookup();
-        if self
-            .check_open(&self.inner.pending.lock().unwrap())
-            .is_err()
-        {
+        if self.check_open().is_err() {
             return Vec::new();
         }
         exports

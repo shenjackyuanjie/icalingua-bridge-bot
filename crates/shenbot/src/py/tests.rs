@@ -144,10 +144,14 @@ impl FixtureClient {
                 tokio::time::sleep(Duration::from_millis(1)).await;
                 tokio::task::spawn_blocking(|| Python::attach(|_| ())).await.unwrap();
                 host.context.update_ica(|state| {
-                    state.loaded_messages_count_by_room.insert(1, 9);
+                    let message = crate::data_struct::ica::messages::Message::new_from_json(
+                        &serde_json::json!({"_id":"fixture"}),
+                    )
+                    .unwrap();
+                    state.store_loaded_messages(1, vec![message], false);
                 });
                 tokio::runtime::Handle::current().id() == expected
-                    && host.context.read_ica(|state| state.loaded_messages_count()) == 9
+                    && host.context.read_ica(|state| state.loaded_messages_count_for(1)) == 1
             })
         })
     }
@@ -178,7 +182,13 @@ fn scenario(name: &str) {
             fixture.plugin("fixture", NORMAL_HOOK);
             fixture.load();
             assert_eq!(registry.owner("fixture"), Some(Ext));
-            assert!(fixture.runtime.block_on(fixture.bot.plugins()).is_empty());
+            assert!(
+                !fixture
+                    .runtime
+                    .block_on(fixture.bot.plugins())
+                    .iter()
+                    .any(|p| p.id == "fixture")
+            );
             assert_eq!(Fixture::internal_module_count(), 0, "冲突候选必须退役");
             let blocked = fixture
                 .runtime
@@ -199,7 +209,7 @@ fn scenario(name: &str) {
                 .block_on(fixture.bot.change_plugin("fixture", crate::host::PluginAction::Disable));
             assert!(matches!(change, crate::host::PluginChange::Changed));
             let entries = fixture.runtime.block_on(fixture.bot.plugins());
-            assert!(matches!(entries.as_slice(), [plugin] if plugin.kind == Py && !plugin.enabled));
+            assert!(entries.iter().any(|p| p.id == "fixture" && p.kind == Py && !p.enabled));
             assert_eq!(registry.claim("fixture", Ext), Err(Py), "停用不能抢占原 ID");
             fixture.close();
             assert_eq!(registry.owner("fixture"), None);

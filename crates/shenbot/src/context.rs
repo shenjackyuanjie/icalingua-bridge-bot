@@ -1,5 +1,8 @@
 //! 单次 Bot 运行实例拥有的配置、状态及网络资源。
-use crate::{config::BotConfig, ica::connection::Connection, status};
+use crate::{
+    builtin::BuiltinBackend, config::BotConfig, host::ExpectedAccount, ica::connection::Connection,
+    status,
+};
 use rust_socketio::asynchronous::Client;
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
@@ -39,6 +42,8 @@ pub struct BotContext {
     pub http: reqwest::Client,
     startup: StartupIdentity,
     pub(crate) ica_connection: Connection<Client>,
+    pub(crate) expected_account: ExpectedAccount,
+    pub(crate) builtin: BuiltinBackend,
     ica: RwLock<status::ica::MainStatus>,
     tailchat: RwLock<status::tailchat::MainStatus>,
 }
@@ -86,7 +91,9 @@ impl BotContext {
         ica: status::ica::MainStatus,
         tailchat: status::tailchat::MainStatus,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|context| Self {
+            builtin: BuiltinBackend::new(context.clone()),
+            expected_account: ExpectedAccount::new(config.ica.as_ref().map(|ica| ica.self_id)),
             config,
             runtime,
             http,
@@ -135,33 +142,72 @@ impl BotContext {
 mod tests {
     use super::*;
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn concurrent_history_updates_and_connection_reset_are_isolated_between_runs() {
-        let first =
-            BotContext::new(BotConfig::default(), tokio::runtime::Handle::current()).unwrap();
+    async fn shared_services_isolate_concurrent_cache_updates_by_run_room_and_account() {
+        use crate::{
+            builtin::{MessageCacheService, StatusService},
+            config::IcaConfig,
+        };
+        use ica_ext_sdk::{HostClient, HostServices};
+
+        struct NoNetwork;
+        impl HostServices for NoNetwork {}
+        let config = BotConfig {
+            enable_ica: true,
+            ica: Some(IcaConfig {
+                private_key: String::new(),
+                host: String::new(),
+                self_id: 10001,
+                notice_room: vec![],
+                notice_start: false,
+                admin_list: vec![],
+                filter_list: vec![],
+                allow_rooms: Some(vec![1]),
+            }),
+            ..Default::default()
+        };
+        let first = BotContext::new(config, tokio::runtime::Handle::current()).unwrap();
         let second =
             BotContext::new(BotConfig::default(), tokio::runtime::Handle::current()).unwrap();
-        second.update_ica(|state| {
-            state.loaded_messages_count_by_room.insert(1, 7);
-        });
+        let session = first.ica_connection.begin();
+        let generation = session.generation;
         let mut workers = Vec::new();
-        for _ in 0..16 {
+        for id in 0..16 {
             let context = first.clone();
             workers.push(tokio::spawn(async move {
-                for _ in 0..100 {
-                    context.update_ica(|state| {
-                        *state.loaded_messages_count_by_room.entry(1).or_default() += 1
-                    });
-                    tokio::task::yield_now().await;
-                }
+                let msg = crate::ica::event_state::decode_add_message(
+                    &serde_json::json!({"roomId":1,"message":{"_id":id.to_string()}}),
+                )
+                .unwrap();
+                assert!(context.builtin.cache.record_live(generation, &msg));
             }));
         }
         for worker in workers {
             worker.await.unwrap();
         }
-        assert_eq!(first.read_ica(|s| s.loaded_messages_count()), 1600);
-        assert_eq!(second.read_ica(|s| s.loaded_messages_count()), 7);
-        first.update_ica(|s| s.clear_loaded_message_counts());
-        assert_eq!(second.read_ica(|s| s.loaded_messages_count()), 7);
+        let exports = first.builtin.services();
+        let client = HostClient::new(Arc::new(NoNetwork)).scoped_with_services(
+            "consumer".into(),
+            None,
+            move || exports.clone(),
+        );
+        let status = client.service::<StatusService>("builtin.status").unwrap();
+        let cache = client.service::<MessageCacheService>("builtin.cache").unwrap();
+        let count = status.query_host_status().unwrap().loaded_messages_count;
+        assert_eq!(count, 16);
+        assert_eq!(cache.get_loaded_messages(1, 20).unwrap().len() as u64, count);
+        assert!(cache.get_loaded_messages(2, 20).is_err());
+        assert_eq!(second.builtin.status.query_host_status().unwrap().loaded_messages_count, 0);
+        first.update_ica(|s| {
+            s.online_status.qqid = 10001;
+            s.update_online_status(status::ica::OnlineData {
+                qqid: 20002,
+                ..Default::default()
+            });
+        });
+        assert!(cache.get_loaded_messages(1, 20).is_err());
+        assert_eq!(status.query_host_status().unwrap().loaded_messages_count, 0);
+        drop(first);
+        assert!(status.query_host_status().is_err(), "插件持有的服务不应延长宿主生命周期");
     }
     #[tokio::test]
     async fn invalid_capacity_combinations_fail_before_starting_backends() {

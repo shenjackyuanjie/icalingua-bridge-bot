@@ -1,13 +1,9 @@
-//! 业务事件是插件内核的输入；握手、管理、动作回执和停机帧不参与业务分发。
+//! 每代通过订阅表接收类型化事件。
 use super::*;
 use std::collections::VecDeque;
 
-/// 每层独立的业务在途上限。共享会话单独排队控制命令和状态快照。
 pub const MAX_EVENTS: usize = 32;
-
-/// 在进程边界直接按 v1 标签写出；共享进程内不再组装和拆解协议帧。
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone)]
 pub enum Event {
     NewMessage(NewMessage),
     SharedSystem(NewMessage),

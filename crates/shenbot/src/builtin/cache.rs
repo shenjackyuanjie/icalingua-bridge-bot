@@ -1,7 +1,7 @@
 //! 只保存已经加载的 Bridge 消息；历史查询不重放实时消息 hook。
 
 #[cfg(test)]
-#[path = "tests/message_cache.rs"]
+#[path = "tests/cache.rs"]
 mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -131,11 +131,10 @@ impl LoadedMessagesCache {
             .map(|entry| &entry.message)
     }
 
-    pub fn counts(&self) -> HashMap<i64, u64> {
-        self.rooms
-            .iter()
-            .map(|(room_id, room)| (*room_id, room.messages.len() as u64))
-            .collect()
+    pub fn count(&self) -> u64 { self.rooms.values().map(|room| room.messages.len() as u64).sum() }
+
+    pub fn count_for(&self, room_id: i64) -> u64 {
+        self.rooms.get(&room_id).map_or(0, |room| room.messages.len() as u64)
     }
 
     pub fn retain_rooms(&mut self, room_ids: &HashSet<i64>) {

@@ -9,11 +9,11 @@ pub mod ica {
 
     use serde_json::{Value, json};
 
+    use crate::builtin::cache::LoadedMessagesCache;
     use crate::data_struct::ica::all_rooms::Room;
     use crate::data_struct::ica::messages::{At, Message};
     pub use crate::data_struct::ica::online_data::OnlineData;
     use crate::ica::event_diagnostics::EventDiagnostics;
-    use crate::ica::message_cache::LoadedMessagesCache;
 
     #[derive(Debug, Clone, Default)]
     pub struct MainStatus {
@@ -21,8 +21,6 @@ pub mod ica {
         pub enable: bool,
         /// qq 是否登录
         pub qq_login: bool,
-        /// 每个房间实际保留的已加载消息数量。
-        pub loaded_messages_count_by_room: HashMap<i64, u64>,
         /// 仅保存已经加载的消息，不主动抓取或常驻完整历史。
         pub loaded_messages: LoadedMessagesCache,
         /// 当前 Bot 实例的无效事件日志窗口，与聊天内容和缓存分开。
@@ -42,8 +40,6 @@ pub mod ica {
         pub fn update_rooms(&mut self, rooms: Vec<Room>) {
             let room_ids: HashSet<_> = rooms.iter().map(|room| room.room_id).collect();
             self.loaded_messages.retain_rooms(&room_ids);
-            self.loaded_messages_count_by_room
-                .retain(|room_id, _| room_ids.contains(room_id));
             self.room_data.retain(|room_id, _| room_ids.contains(room_id));
             self.rooms = rooms;
         }
@@ -55,9 +51,7 @@ pub mod ica {
             messages: Vec<Message>,
             replace: bool,
         ) -> usize {
-            let accepted = self.loaded_messages.store(room_id, messages, replace);
-            self.sync_loaded_counts();
-            accepted
+            self.loaded_messages.store(room_id, messages, replace)
         }
 
         pub fn get_loaded_messages(&self, room_id: i64, limit: usize) -> Vec<Message> {
@@ -70,15 +64,11 @@ pub mod ica {
             message_id: &str,
             patch: &Value,
         ) -> Result<bool, serde_json::Error> {
-            let result = self.loaded_messages.patch(room_id, message_id, patch);
-            self.sync_loaded_counts();
-            result
+            self.loaded_messages.patch(room_id, message_id, patch)
         }
 
         pub fn mark_message_deleted(&mut self, message_id: &str) -> bool {
-            let first = self.loaded_messages.mark_deleted(message_id);
-            self.sync_loaded_counts();
-            first
+            self.loaded_messages.mark_deleted(message_id)
         }
 
         pub fn renew_loaded_message_url(
@@ -86,9 +76,7 @@ pub mod ica {
             message_id: &str,
             url: &str,
         ) -> Vec<(i64, Value)> {
-            let patches = self.loaded_messages.renew_url(message_id, url);
-            self.sync_loaded_counts();
-            patches
+            self.loaded_messages.renew_url(message_id, url)
         }
 
         /// QQ 同步已读既清未读数量，也清 @ 与定位标记。
@@ -104,30 +92,24 @@ pub mod ica {
             }
         }
 
-        fn sync_loaded_counts(&mut self) {
-            self.loaded_messages_count_by_room = self.loaded_messages.counts();
-        }
         /// 更新 `online_status` 状态。
-        pub fn update_online_status(&mut self, status: OnlineData) { self.online_status = status; }
-
-        /// 返回所有房间已加载消息数量的饱和总和。
-        pub fn loaded_messages_count(&self) -> u64 {
-            self.loaded_messages_count_by_room
-                .values()
-                .copied()
-                .fold(0_u64, u64::saturating_add)
+        pub fn update_online_status(&mut self, status: OnlineData) {
+            if self.online_status.qqid > 0 && self.online_status.qqid != status.qqid {
+                self.clear_loaded_message_counts();
+            }
+            self.qq_login = status.online;
+            self.online_status = status;
         }
 
-        /// 返回指定房间实际保留的已加载消息数量。
+        /// 直接统计有界缓存，避免淘汰或补丁更新后计数与内容分离。
+        pub fn loaded_messages_count(&self) -> u64 { self.loaded_messages.count() }
+
         pub fn loaded_messages_count_for(&self, room_id: i64) -> u64 {
-            self.loaded_messages_count_by_room.get(&room_id).copied().unwrap_or(0)
+            self.loaded_messages.count_for(room_id)
         }
 
         /// 清理上一条 ICA 连接留下的历史缓存、计数与撤回去重。
-        pub fn clear_loaded_message_counts(&mut self) {
-            self.loaded_messages.clear();
-            self.loaded_messages_count_by_room.clear();
-        }
+        pub fn clear_loaded_message_counts(&mut self) { self.loaded_messages.clear(); }
     }
 }
 

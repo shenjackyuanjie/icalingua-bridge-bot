@@ -9,10 +9,6 @@ use toml::from_str;
 
 use crate::data_struct::{ica, tailchat};
 
-mod external;
-pub(crate) use external::load_units;
-pub use external::{ExtConfig, ExtPluginConfig, ReloadMode};
-
 /// Icalingua bot 的配置
 #[derive(Debug, Clone, Deserialize)]
 pub struct IcaConfig {
@@ -164,11 +160,6 @@ pub struct BotConfig {
     pub enable_py: bool,
     /// Python 插件配置
     pub py: Option<PyConfig>,
-
-    /// 是否启用 ICA 外部进程插件。
-    #[serde(default)]
-    pub enable_ext: bool,
-    pub ext: Option<ExtConfig>,
 }
 
 impl BotConfig {
@@ -176,8 +167,13 @@ impl BotConfig {
     pub fn new_from_path(config_file_path: String) -> Self {
         // try read config from file
         let config = fs::read_to_string(&config_file_path).expect("Failed to read config file");
-        let ret: Self = from_str(&config).unwrap_or_else(|e| {
-            panic!("Failed to parse config file {}\ne:{:?}", config_file_path, e)
+        let table = from_str::<toml::Table>(&config)
+            .unwrap_or_else(|e| panic!("读取配置 {config_file_path} 失败：{}", e.message()));
+        if table.get("enable_ext").and_then(toml::Value::as_bool) == Some(true) {
+            panic!("外部进程插件已移除，请移除 enable_ext 并使用带 --plugins 的原生版 shenbot");
+        }
+        let ret: Self = table.try_into().unwrap_or_else(|e: toml::de::Error| {
+            panic!("配置 {config_file_path} 无效：{}", e.message())
         });
         ret
     }
@@ -206,9 +202,6 @@ impl BotConfig {
 
     /// 检查是否启用 Python 插件
     pub fn check_py(&self) -> bool { self.enable_py }
-
-    /// 检查是否启用外部进程插件。
-    pub fn check_ext(&self) -> bool { self.enable_ext }
 
     /// 返回 Icalingua 配置。
     pub fn ica(&self) -> &IcaConfig { self.ica.as_ref().expect("No ica config found") }

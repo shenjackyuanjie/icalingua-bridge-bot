@@ -164,7 +164,8 @@ fn backend_error(
 }
 
 /// 启动已启用的插件与聊天后端；可由二进制将强制退出映射为真正的进程退出。
-pub async fn run() -> anyhow::Result<()> {
+pub async fn run() -> anyhow::Result<()> { run_with_units(Vec::new()).await }
+pub(crate) async fn run_with_units(units: Vec<shen_runtime::Unit>) -> anyhow::Result<()> {
     let mut interrupts = Interrupts::new()?;
     let startup = process_startup().clone();
     tracing::info!("shenbot-rs v{VERSION} starting");
@@ -176,7 +177,7 @@ pub async fn run() -> anyhow::Result<()> {
         tokio::runtime::Handle::current(),
         startup,
     )?;
-    let host = BotHost::new(context)?;
+    let host = BotHost::with_units(context, units)?;
     let mut backends = Backends::default();
     let starting = host.start();
     tokio::pin!(starting);

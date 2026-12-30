@@ -63,9 +63,9 @@ cargo build --release
 cargo run --release -- -c config.toml
 ```
 
-## ICA 外部进程插件
+## 0.10 内置与原生插件
 
-外部插件以独立进程运行，可与 Python 插件一同启用。配置、热切与 Rust SDK 用法见[外部进程插件指南](docs/external-plugins.md)。
+内置服务、管理命令和原生库运行在同一个 Bot 进程。两种构建入口、升级及权限见[插件指南](docs/external-plugins.md)。
 
 ## oicq Bridge 插件 API
 

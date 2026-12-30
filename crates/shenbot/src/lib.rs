@@ -2,17 +2,18 @@
 
 use std::time::SystemTime;
 
-mod commands;
+pub mod builtin;
 /// 加载 `config` 子模块。
 pub mod config;
 pub mod context;
 pub mod host;
 pub use host::runtime::{ForcedShutdown, run};
+mod cli;
 /// 加载 `data_struct` 子模块。
 pub mod data_struct;
 /// 加载 `error` 子模块。
 pub mod error;
-pub mod ext;
+pub use cli::launch;
 /// 加载 `py` 子模块。
 mod py;
 /// 加载 `status` 子模块。
@@ -32,7 +33,7 @@ pub const ICA_VERSION: &str = "2.0.6";
 pub const TAILCHAT_VERSION: &str = "2.0.0";
 
 /// 获取帮助信息。
-pub fn help_msg() -> String { commands::help(&client_id()) }
+pub fn help_msg() -> String { builtin::help(&client_id()) }
 
 /// CLI 解析前记录进程启动时间，交给其创建的运行实例。
 pub fn init_start_up_time() { let _ = context::process_startup(); }

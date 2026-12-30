@@ -1,4 +1,4 @@
-//! NDJSON v1 线协议类型；未知字段不会影响已有消息的解析。
+//! 插件和宿主共用的业务类型。
 
 use std::{
     collections::BTreeMap,
@@ -9,175 +9,6 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u32 = 1;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum HostToPlugin {
-    HelloAck(HelloAck),
-    NewMessage(NewMessage),
-    SharedCommand(SharedCommand),
-    SharedSystem(NewMessage),
-    MessageCandidate(MessageCandidate),
-    ConnectionState(ConnectionState),
-    RoomsUpdated { rooms: Vec<Room> },
-    JoinRequest(JoinRequest),
-    DeleteMessage(DeleteMessage),
-    MessageUpdated(MessageUpdated),
-    Response(Response),
-    Shutdown(Shutdown),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum PluginToHost {
-    Hello(Hello),
-    SharedReport(SharedReport),
-    SendMessage {
-        req_id: u64,
-        #[serde(flatten)]
-        message: SendMessage,
-    },
-    GetNtPicUrl {
-        req_id: u64,
-        file_id: String,
-    },
-    SetGroupBan {
-        req_id: u64,
-        room_id: i64,
-        user_id: i64,
-        duration: u64,
-    },
-    SendRoomSignIn {
-        req_id: u64,
-        room_id: i64,
-    },
-    DeleteMessage {
-        req_id: u64,
-        room_id: i64,
-        msg_id: String,
-    },
-    SendPoke {
-        req_id: u64,
-        room_id: i64,
-        user_id: i64,
-    },
-    FetchMessages {
-        req_id: u64,
-        room_id: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        options: Option<Value>,
-    },
-    SearchMessages {
-        req_id: u64,
-        room_id: i64,
-        keyword: String,
-        #[serde(default)]
-        offset: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sender_id: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        start_time: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        end_time: Option<i64>,
-    },
-    QueryHostStatus {
-        req_id: u64,
-    },
-    GetGroupMembers {
-        req_id: u64,
-        room_id: i64,
-    },
-    GetMutedGroupMembers {
-        req_id: u64,
-        room_id: i64,
-    },
-    GetFriends {
-        req_id: u64,
-    },
-    GetGroups {
-        req_id: u64,
-    },
-    GetSystemMessages {
-        req_id: u64,
-    },
-    GetForwardMessages {
-        req_id: u64,
-        res_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_name: Option<String>,
-    },
-    FetchMessagesBySender {
-        req_id: u64,
-        room_id: i64,
-        sender_id: i64,
-        #[serde(default)]
-        offset: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        snapshot_time: Option<i64>,
-    },
-    FetchMessagesAround {
-        req_id: u64,
-        room_id: i64,
-        msg_id: String,
-        #[serde(default = "default_around_count")]
-        before: usize,
-        #[serde(default = "default_around_count")]
-        after: usize,
-    },
-    FetchImageMessages {
-        req_id: u64,
-        room_id: i64,
-        #[serde(default)]
-        offset: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        end_time: Option<i64>,
-    },
-    GetLoadedMessages {
-        req_id: u64,
-        room_id: i64,
-        #[serde(default = "default_loaded_limit")]
-        limit: usize,
-    },
-    HandleRequest {
-        req_id: u64,
-        request_type: String,
-        flag: String,
-        accept: bool,
-    },
-    ReportRead {
-        req_id: u64,
-        message_id: String,
-    },
-    SendMergedForward {
-        req_id: u64,
-        room_id: i64,
-        nodes: Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dm: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin: Option<i64>,
-    },
-    RequestReload {
-        req_id: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-    },
-    /// 插件发往宿主的单向结构化日志，不分配 req_id、不等待回执。
-    Log {
-        level: LogLevel,
-        message: String,
-    },
-}
-
-/// 宿主向共享单元内的一个插件发出的管理命令。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SharedCommand {
-    pub req_id: u64,
-    pub id: String,
-    pub action: SharedAction,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SharedAction {
@@ -185,30 +16,12 @@ pub enum SharedAction {
     Disable,
     Reload,
 }
-
-/// 共享单元的状态快照；响应命令时附带对应的执行结果。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SharedReport {
-    pub entries: Vec<SharedEntry>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<SharedResult>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedEntry {
     pub id: String,
     pub name: String,
     pub enabled: bool,
     pub state: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SharedResult {
-    pub req_id: u64,
-    pub ok: bool,
-    pub changed: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,18 +31,6 @@ pub enum LogLevel {
     Info,
     Warn,
     Error,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Hello {
-    pub protocol_version: u32,
-    pub id: String,
-    /// 共享单元声明的完整子插件 ID，宿主在 hello_ack 前与 unit 核对。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub shared_ids: Vec<String>,
-    pub name: String,
-    pub version: String,
-    pub subscribe: Subscribe,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -383,14 +184,6 @@ fn current_unix_timestamp() -> i64 {
         .unwrap_or(0)
 }
 
-fn default_around_count() -> usize {
-    20
-}
-
-fn default_loaded_limit() -> usize {
-    200
-}
-
 /// 好友申请、加群申请或群邀请事件，字段与宿主 `JoinRequestRoom` 对齐。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinRequest {
@@ -508,16 +301,6 @@ pub struct Image {
     pub mime: String,
     #[serde(default)]
     pub as_sticker: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Response {
-    pub req_id: u64,
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

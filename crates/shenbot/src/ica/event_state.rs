@@ -31,15 +31,23 @@ pub struct MessageUpdate {
 pub fn decode_add_message(value: &Value) -> Result<NewMessage, serde_json::Error> {
     let room_id = room_id(value.get("roomId"))?;
     let raw = value.get("message").ok_or_else(|| invalid("缺少 Message"))?;
-    Ok(NewMessage::new(room_id, Message::new_from_json(raw)?))
+    Ok(NewMessage::new(room_id, decode_room_message(room_id, raw)?))
+}
+
+fn decode_room_message(room_id: i64, raw: &Value) -> Result<Message, serde_json::Error> {
+    let message = Message::new_from_json(raw)?;
+    if message.room_id.is_some_and(|id| id != room_id) {
+        return Err(invalid("Message 与事件的 roomId 不一致"));
+    }
+    Ok(message)
 }
 
 /// 部分坏消息不阻断同一批次其他合法消息；调用者不把结果投递为新消息。
-pub fn decode_messages(values: &[Value]) -> (Vec<Message>, usize) {
+fn decode_messages(room_id: i64, values: &[Value]) -> (Vec<Message>, usize) {
     let mut messages = Vec::with_capacity(values.len());
     let mut rejected = 0;
     for value in values {
-        match Message::new_from_json(value) {
+        match decode_room_message(room_id, value) {
             Ok(message) => messages.push(message),
             Err(_) => rejected += 1,
         }
@@ -48,7 +56,7 @@ pub fn decode_messages(values: &[Value]) -> (Vec<Message>, usize) {
 }
 
 pub fn store_messages(status: &mut MainStatus, room_id: i64, values: &[Value]) -> LoadedBatch {
-    let (messages, rejected) = decode_messages(values);
+    let (messages, rejected) = decode_messages(room_id, values);
     let accepted = status.store_loaded_messages(room_id, messages, false);
     LoadedBatch {
         accepted,
@@ -82,6 +90,9 @@ pub fn renew_message(
     // 未加载的消息也验证补丁类型，但不创建假消息或触发实时新消息。
     let mut validation = Message::new_from_json(&json!({"_id": message_id}))?;
     validation.apply_patch(patch)?;
+    if validation.room_id.is_some_and(|id| id != room_id) {
+        return Err(invalid("Message patch 不能改变房间"));
+    }
     status.patch_loaded_message(room_id, &message_id, patch)?;
     let first_deletion = patch.get("deleted").and_then(Value::as_bool) == Some(true)
         && status.mark_message_deleted(&message_id);

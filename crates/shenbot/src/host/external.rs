@@ -7,29 +7,28 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ica_ext_sdk::{
-    ConnectionState, DeleteMessage, Event, GroupMember, HelloAck, HostStatus, Image, JoinRequest,
-    MessageCandidate, MessageFile, MessageUpdated, NewMessage, ReplyMessage, Room, SendMessage,
-    async_trait,
+    ConnectionState, DeleteMessage, Event, GroupMember, HelloAck, HostClient, HostServices,
+    HostStatus, Image, JoinRequest, LogLevel, MessageCandidate, MessageUpdated, NewMessage, Room,
+    SendMessage, Shutdown, ShutdownReason, async_trait,
 };
 use rust_socketio::asynchronous::Client;
 use serde_json::{Value, json};
+use shen_runtime::Manager;
 use tokio::io::AsyncReadExt;
 
 use crate::{
-    config::ExtPluginConfig,
     context::BotContext,
-    data_struct::ica::{all_rooms, files, group_members, messages},
-    ext::{ExtHostServices, ExtPluginHost, ExtPluginState},
+    data_struct::ica::{all_rooms, group_members, messages},
     ica::{client, connection::Connection},
 };
 
 use super::{
     ExpectedAccount, PluginAction, PluginChange,
-    plugin::{PluginBackend, PluginKind, PluginRegistry, PluginSummary, already_applied},
+    plugin::{PluginBackend, PluginKind, PluginRegistry, PluginSummary},
 };
 
 pub(super) struct ExternalBackend {
-    core: Arc<ExtPluginHost>,
+    core: Arc<Manager>,
     services: Arc<IcaServices>,
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -40,36 +39,25 @@ impl PluginBackend for ExternalBackend {
 
     async fn append_plugins(&self, plugins: &mut Vec<PluginSummary>) {
         plugins.extend(self.core.summaries().into_iter().map(|entry| PluginSummary {
-            name: entry.name.unwrap_or_else(|| entry.id.clone()),
+            name: entry.name,
             id: entry.id,
             kind: self.kind(),
             enabled: entry.enabled,
-            state: Some(match entry.state {
-                ExtPluginState::Stopped => "停止",
-                ExtPluginState::Starting => "启动中",
-                ExtPluginState::Active => "活动",
-                ExtPluginState::Draining => "排空中",
-                ExtPluginState::Backoff => "等待重启",
-                ExtPluginState::Failed => "失败",
+            state: Some(match entry.state.as_str() {
+                "stopped" => "停止",
+                "starting" => "启动中",
+                "active" => "活动",
+                "draining" => "排空中",
+                _ => "失败",
             }),
         }));
     }
 
     async fn change(&self, id: &str, action: PluginAction) -> PluginChange {
-        if !self.core.contains(id) {
-            return PluginChange::NotFound;
-        }
-        if self
-            .core
-            .unit_enabled(id)
-            .is_some_and(|enabled| already_applied(action, enabled))
-        {
-            return PluginChange::Unchanged;
-        }
-        match self.core.change(id, action).await {
+        match self.core.command(id, action).await {
             Ok(true) => PluginChange::Changed,
             Ok(false) => PluginChange::Unchanged,
-            Err(error) => PluginChange::Failed(error.into()),
+            Err(error) => PluginChange::Failed(anyhow::anyhow!(error)),
         }
     }
 }
@@ -79,20 +67,15 @@ impl ExternalBackend {
         context: &Arc<BotContext>,
         registry: &PluginRegistry,
         expected_account: ExpectedAccount,
+        units: Vec<shen_runtime::Unit>,
     ) -> anyhow::Result<Self> {
-        // 与 Python 共用插件目录；即使禁用了 Python，也沿用显式设置的插件路径。
-        let directory =
-            context.config.py.as_ref().map_or("./plugins", |py| py.plugin_path.as_str());
-        let units = crate::config::load_units(std::path::Path::new(directory))?;
-        let config = context.config.ext.clone().unwrap_or_default();
-        // 在 Python 首次扫描前保留 unit 以及子插件的 ID，含未启用的插件。
-        for id in units.iter().flat_map(ExtPluginConfig::reserved_ids) {
+        for id in units.iter().map(|unit| unit.id.as_str()) {
             registry
                 .claim(id, PluginKind::Ext)
                 .map_err(|_| anyhow::anyhow!("外部插件 ID 重复：{id}"))?;
         }
         let services = Arc::new(IcaServices::new(context.clone(), expected_account));
-        let core = Arc::new(ExtPluginHost::new(config, units, services.clone())?);
+        let core = Arc::new(Manager::with_services(units, context.builtin.services()));
         Ok(Self {
             core,
             services,
@@ -101,7 +84,9 @@ impl ExternalBackend {
     }
 
     pub(super) async fn start(&self) {
-        self.core.start_enabled().await;
+        self.core
+            .start(HostClient::new(self.services.clone()), self.services.hello_ack().await)
+            .await;
         let mut watcher = self.watcher.lock().expect("外部插件连接观察器锁被污染");
         if watcher.is_none() {
             *watcher = Some(self.services.watch(&self.core));
@@ -116,7 +101,12 @@ impl ExternalBackend {
             watcher.abort();
             let _ = watcher.await;
         }
-        self.core.shutdown().await;
+        self.core
+            .stop(Shutdown {
+                reason: ShutdownReason::HostExit,
+                grace_ms: 30_000,
+            })
+            .await;
     }
 
     pub(super) fn dispatch_message(&self, generation: u64, message: &messages::NewMessage) {
@@ -181,12 +171,13 @@ impl Drop for ExternalBackend {
     }
 }
 
-// NDJSON 只传路径；路径与内联附件共享一个独立的解码后总量预算。
+// 路径与内联附件共享一个独立的解码后总量预算。
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct IcaServices {
+    logger: tokio::sync::mpsc::Sender<(String, LogLevel, String)>,
     context: Arc<BotContext>,
     expected_account: ExpectedAccount,
     // 不能在重连或换 QQ 后把上一连接的群名装入 hello_ack。
@@ -195,7 +186,20 @@ struct IcaServices {
 
 impl IcaServices {
     fn new(context: Arc<BotContext>, expected_account: ExpectedAccount) -> Self {
+        // tracing 回调内不能再次设置线程分发器。日志不阻塞事件，最后一个发送端释放后退出。
+        let (logger, mut logs) = tokio::sync::mpsc::channel::<(String, LogLevel, String)>(128);
+        context.runtime.spawn(async move {
+            while let Some((id, level, message)) = logs.recv().await {
+                match level {
+                    LogLevel::Debug => tracing::debug!(plugin = id, ?message),
+                    LogLevel::Info => tracing::info!(plugin = id, ?message),
+                    LogLevel::Warn => tracing::warn!(plugin = id, ?message),
+                    LogLevel::Error => tracing::error!(plugin = id, ?message),
+                }
+            }
+        });
         Self {
+            logger,
             context,
             expected_account,
             rooms: RwLock::default(),
@@ -205,7 +209,7 @@ impl IcaServices {
     fn connection(&self) -> &Connection<Client> { &self.context.ica_connection }
 
     /// 复用不轮询的连接观察器。断线时推送离线及空房间，重连只发布新代快照。
-    pub(super) fn watch(self: &Arc<Self>, ext: &Arc<ExtPluginHost>) -> tokio::task::JoinHandle<()> {
+    pub(super) fn watch(self: &Arc<Self>, ext: &Arc<Manager>) -> tokio::task::JoinHandle<()> {
         let mut updates = self.connection().subscribe();
         let services = Arc::downgrade(self);
         let ext = Arc::downgrade(ext);
@@ -332,21 +336,7 @@ impl IcaServices {
     }
 
     fn message_snapshot(&self, account: i64, value: &messages::NewMessage) -> NewMessage {
-        let message = &value.msg;
-        NewMessage {
-            room_id: value.room_id,
-            msg_id: message.msg_id.clone(),
-            sender_id: message.sender_id,
-            sender_name: message.sender_name.clone(),
-            role: message.role.clone(),
-            content: message.content.clone(),
-            time_ms: message.time.timestamp_millis(),
-            is_from_self: account == message.sender_id,
-            is_admin: self.admin_list().contains(&message.sender_id),
-            is_reply: message.reply.is_some(),
-            reply_to: message.reply.as_ref().map(reply_snapshot),
-            files: message.files.iter().map(file_snapshot).collect(),
-        }
+        crate::builtin::message_snapshot(self.admin_list(), account, value)
     }
 
     pub(super) fn join_request(
@@ -478,8 +468,7 @@ impl IcaServices {
     }
 }
 
-#[async_trait]
-impl ExtHostServices for IcaServices {
+impl IcaServices {
     async fn hello_ack(&self) -> HelloAck {
         let current = self.connection().current();
         let startup_time_ms = self
@@ -501,8 +490,14 @@ impl ExtHostServices for IcaServices {
             startup_time_ms,
         }
     }
-
+}
+#[async_trait]
+impl HostServices for IcaServices {
+    fn log(&self, id: &str, level: LogLevel, message: String) {
+        let _ = self.logger.try_send((id.to_owned(), level, message));
+    }
     async fn send_message(&self, action: SendMessage) -> Result<(), String> {
+        validate_message(&action)?;
         let (generation, _, _) = self.current_client(None)?;
         self.check_room(action.room_id)?;
         let reply = action
@@ -546,6 +541,9 @@ impl ExtHostServices for IcaServices {
     }
 
     async fn get_nt_pic_url(&self, file_id: String) -> Result<String, String> {
+        if file_id.trim().is_empty() {
+            return Err("文件 ID 不能为空".into());
+        }
         let (generation, _, socket) = self.current_client(None)?;
         // oicq Bridge 的第二个位置参数保留，oicq 通过 file_id 本身解析资源。
         let url = client::get_nt_pic_url_by_file_id(&socket, &file_id, "").await?;
@@ -661,25 +659,7 @@ impl ExtHostServices for IcaServices {
     }
 
     async fn query_host_status(&self) -> Result<HostStatus, String> {
-        let filtered = self
-            .context
-            .config
-            .ica
-            .as_ref()
-            .map_or_else(Vec::new, |config| config.filter_list.clone());
-        Ok(self.context.read_ica(|state| HostStatus {
-            qq_login: state.qq_login,
-            online: state.online_status.online,
-            self_id: state.online_status.qqid,
-            nick_name: state.online_status.nick.clone(),
-            bridge_ica_version: state.online_status.icalingua_info.ica_version.clone(),
-            os_info: state.online_status.icalingua_info.os_info.clone(),
-            resident_set_size: state.online_status.icalingua_info.resident_set_size.clone(),
-            heap_used: state.online_status.icalingua_info.heap_used.clone(),
-            loaded_messages_count: state.loaded_messages_count(),
-            load: state.online_status.icalingua_info.load.clone(),
-            filtered,
-        }))
+        self.context.builtin.status.query_host_status()
     }
 
     async fn get_group_members(&self, room_id: i64) -> Result<Vec<GroupMember>, String> {
@@ -818,15 +798,7 @@ impl ExtHostServices for IcaServices {
         room_id: i64,
         limit: usize,
     ) -> Result<Vec<NewMessage>, String> {
-        self.check_room(room_id)?;
-        let (account, loaded) = self.context.read_ica(|state| {
-            let account = self.expected_account.get().unwrap_or(state.online_status.qqid);
-            (account, state.get_loaded_messages(room_id, limit))
-        });
-        Ok(loaded
-            .into_iter()
-            .map(|msg| self.message_snapshot(account, &messages::NewMessage::new(room_id, msg)))
-            .collect())
+        self.context.builtin.cache.get_loaded_messages(room_id, limit)
     }
 
     async fn handle_request(
@@ -878,39 +850,22 @@ fn group_member_snapshot(member: group_members::GroupMember) -> GroupMember {
     }
 }
 
-fn reply_snapshot(reply: &messages::ReplyMessage) -> ReplyMessage {
-    let files = reply
-        .files
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|value| serde_json::from_value::<files::MessageFile>(value.clone()).ok())
-        .map(|file| file_snapshot(&file))
-        .collect();
-    ReplyMessage {
-        msg_id: reply.msg_id.clone(),
-        sender_id: reply.raw_data.get("senderId").and_then(serde_json::Value::as_i64),
-        sender_name: reply.sender_name.clone(),
-        content: reply.content.clone(),
-        files,
+fn validate_message(message: &SendMessage) -> Result<(), String> {
+    if message.text.as_ref().is_none_or(String::is_empty) && message.images.is_empty() {
+        return Err("发送的消息必须包含文字或图片".into());
     }
-}
-
-fn file_snapshot(file: &files::MessageFile) -> MessageFile {
-    MessageFile {
-        file_type: file.file_type.clone(),
-        url: file.url.clone(),
-        fid: file.fid.clone(),
-        name: file.name.clone(),
-        size: file.size,
-        order: file.order,
-        width: file.width,
-        height: file.height,
-        is_face: file.is_face,
-        extra: file.extra.clone(),
+    for image in &message.images {
+        let has_source = match (&image.path, &image.base64) {
+            (Some(path), None) => !path.as_os_str().is_empty(),
+            (None, Some(data)) => !data.is_empty(),
+            _ => false,
+        };
+        if !has_source || image.mime.trim().is_empty() {
+            return Err("图片必须包含 MIME，并且只能提供一个非空的 path 或 base64".into());
+        }
     }
+    Ok(())
 }
-
 async fn read_image(image: Image, remaining: usize) -> Result<(Vec<u8>, String), String> {
     if !image.mime.strip_prefix("image/").is_some_and(|subtype| {
         !subtype.is_empty()

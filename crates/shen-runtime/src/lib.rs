@@ -1,5 +1,5 @@
 //! 每个单元有一个独立的生命周期任务。路由、快照与受理资格在同一把短锁下切换，
-//! 加载、插件回调、排空与协议写入都在锁外执行。
+//! 加载、插件回调、排空都在锁外执行。
 
 use std::{
     sync::{Arc, Mutex, MutexGuard, Weak},
@@ -7,8 +7,8 @@ use std::{
 };
 
 use ica_ext_sdk::{
-    Event, HelloAck, HostClient, PluginHandler, PluginManifest, Session, SharedAction,
-    SharedCommand, SharedEntry, SharedReport, SharedResult, Shutdown,
+    Event, HelloAck, HostClient, PluginHandler, PluginManifest, Services, SharedAction,
+    SharedEntry, Shutdown,
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -58,10 +58,8 @@ struct Core {
     units: Vec<Unit>,
     registry: Mutex<Registry>,
     stop: watch::Sender<Option<Shutdown>>,
-    // 串行化快照的采集与发送，避免并发自重载的旧快照覆盖新状态。
-    reporting: tokio::sync::Mutex<()>,
+    builtin: Vec<(String, Arc<Services>)>,
 }
-
 #[derive(Default)]
 struct Registry {
     ack: Option<HelloAck>,
@@ -82,6 +80,9 @@ struct Slot {
 
 impl Manager {
     pub fn new(units: Vec<Unit>) -> Self {
+        Self::with_services(units, Vec::new())
+    }
+    pub fn with_services(units: Vec<Unit>, builtin: Vec<(String, Arc<Services>)>) -> Self {
         let slots = units
             .iter()
             .map(|unit| Slot {
@@ -103,13 +104,13 @@ impl Manager {
                     ..Default::default()
                 }),
                 stop: watch::channel(None).0,
-                reporting: tokio::sync::Mutex::new(()),
+                builtin,
             }),
             workers: Mutex::new(JoinSet::new()),
         }
     }
 
-    fn route(&self, event: Event) {
+    pub fn dispatch(&self, event: Event) {
         let mut registry = self.core.lock();
         if registry.closing {
             return;
@@ -150,7 +151,7 @@ impl Manager {
         }
     }
 
-    async fn command(&self, cmd: SharedCommand) -> Outcome {
+    pub async fn command(&self, id: &str, action: SharedAction) -> Outcome {
         let (tx, rx) = oneshot::channel();
         {
             let mut registry = self.core.lock();
@@ -160,10 +161,10 @@ impl Manager {
             let slot = registry
                 .slots
                 .iter_mut()
-                .find(|s| s.entry.id == cmd.id)
+                .find(|s| s.entry.id == id)
                 .ok_or("未知子插件")?;
             slot.submit(Request {
-                action: cmd.action,
+                action,
                 reply: Some(tx),
             })?;
         }
@@ -192,35 +193,29 @@ impl Core {
         if registry.closing {
             return Vec::new();
         }
-        registry
-            .slots
+        self.builtin
             .iter()
-            .filter_map(|slot| {
+            .cloned()
+            .chain(registry.slots.iter().filter_map(|slot| {
                 let active = slot.active.as_ref()?;
                 if active.scope.is_revoked() {
                     return None;
                 }
                 Some((slot.entry.id.clone(), active.services.clone()))
-            })
+            }))
             .collect()
     }
-
-    async fn report(&self, host: &HostClient, result: Option<SharedResult>) {
-        let _turn = self.reporting.lock().await;
-        let entries = self.lock().slots.iter().map(|s| s.entry.clone()).collect();
-        if let Err(error) = host.shared_report(SharedReport { entries, result }).await {
-            tracing::warn!(%error, "共享插件状态上报失败");
-        }
-    }
 }
-
-#[ica_ext_sdk::async_trait]
-impl Session for Manager {
-    fn shared_ids(&self) -> Vec<String> {
-        self.core.units.iter().map(|unit| unit.id.clone()).collect()
+impl Manager {
+    pub fn summaries(&self) -> Vec<SharedEntry> {
+        self.core
+            .lock()
+            .slots
+            .iter()
+            .map(|s| s.entry.clone())
+            .collect()
     }
-
-    async fn start(&self, host: HostClient, mut ack: HelloAck) {
+    pub async fn start(&self, host: HostClient, mut ack: HelloAck) {
         if ack.connection.ready {
             ack.self_id = ack.self_id.or(ack.connection.account);
         }
@@ -244,32 +239,13 @@ impl Session for Manager {
                 tracing::warn!("子插件启动任务提前结束");
             }
         }
-        if !self.core.lock().closing {
-            self.core.report(&host, None).await;
-        }
     }
-
-    async fn control(&self, host: HostClient, cmd: SharedCommand) {
-        let req_id = cmd.req_id;
-        let outcome = self.command(cmd).await;
-        let result = SharedResult {
-            req_id,
-            ok: outcome.is_ok(),
-            changed: outcome.unwrap_or(false),
-            error: outcome.err().map(String::from),
-        };
-        self.core.report(&host, Some(result)).await;
+    pub fn stop_accepting(&self) {
+        self.core.lock().closing = true;
     }
-
-    async fn stop(&self, _host: HostClient, shutdown: Shutdown) {
-        {
-            let mut registry = self.core.lock();
-            if registry.closing {
-                return;
-            }
-            registry.closing = true;
-            self.core.stop.send_replace(Some(shutdown));
-        }
+    pub async fn stop(&self, shutdown: Shutdown) {
+        self.stop_accepting();
+        self.core.stop.send_replace(Some(shutdown));
         let mut workers = std::mem::take(&mut *self.workers.lock().unwrap());
         let budget = Duration::from_millis(shutdown.grace_ms);
         if timeout(budget, async {
@@ -298,9 +274,5 @@ impl Session for Manager {
             scope.revoke();
         }
         drop(slots);
-    }
-
-    async fn dispatch(&self, _: HostClient, event: Event) {
-        self.route(event);
     }
 }

@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use serde_json::json;
 
 use crate::data_struct::ica::messages::Message;
@@ -16,19 +14,6 @@ fn message(id: &str, tick: i64) -> Message {
 fn room(id: i64) -> serde_json::Value {
     json!({"roomId":id,"roomName":"测试","index":0,"unreadCount":0,"priority":3,
         "utime":1_700_000_000_000_i64,"lastMessage":{}})
-}
-
-#[test]
-fn loaded_count_is_saturating_and_missing_room_is_zero() {
-    let mut status = MainStatus {
-        loaded_messages_count_by_room: HashMap::from([(1, u64::MAX), (2, 10)]),
-        ..Default::default()
-    };
-    assert_eq!(status.loaded_messages_count(), u64::MAX);
-    assert_eq!(status.loaded_messages_count_for(2), 10);
-    assert_eq!(status.loaded_messages_count_for(3), 0);
-    status.clear_loaded_message_counts();
-    assert_eq!(status.loaded_messages_count(), 0);
 }
 
 #[test]

@@ -21,7 +21,7 @@ impl HostClient {
     /// 注册本代的可取消任务。撤销时中止；需要持久化或排空的工作仍由 on_shutdown 显式收尾。
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> Result<(), SdkError> {
         let mut slot = self.tasks.0.lock().unwrap();
-        self.check_open(&self.inner.pending.lock().unwrap())?;
+        self.check_open()?;
         let tasks = slot.as_mut().ok_or(SdkError::Closed)?;
         while tasks.try_join_next().is_some() {}
         tasks.spawn(task);

@@ -21,7 +21,6 @@ use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::sync::Semaphore;
 
 /// 指定 self_id 时只认该账号，否则按本宿主首次就绪的账号绑定，跨重连保持。
 #[derive(Clone)]
@@ -36,7 +35,7 @@ impl ExpectedAccount {
         Self(Arc::new(account))
     }
 
-    fn get(&self) -> Option<i64> { self.0.get().copied() }
+    pub(crate) fn get(&self) -> Option<i64> { self.0.get().copied() }
 
     pub(crate) fn ready<T: Clone>(&self, state: &ConnectionState<T>) -> Option<i64> {
         let account = state.account.filter(|_| state.ready())?;
@@ -51,19 +50,25 @@ pub struct BotHost {
     py: Option<Arc<PyPluginHost>>,
     ext: Option<ExternalBackend>,
     accepting: AtomicBool,
-    pub(crate) fetch_slot: Arc<Semaphore>,
-    pub(crate) command_slots: Arc<Semaphore>,
 }
 
 impl BotHost {
     pub fn new(context: Arc<BotContext>) -> anyhow::Result<Arc<Self>> {
+        Self::with_units(context, Vec::new())
+    }
+
+    /// 内置插件总是先占用 ID；进程内 Rust 单元可选，Python 使用同一目录。
+    pub fn with_units(
+        context: Arc<BotContext>,
+        units: Vec<shen_runtime::Unit>,
+    ) -> anyhow::Result<Arc<Self>> {
         let registry = Arc::new(PluginRegistry::default());
-        let expected_account =
-            ExpectedAccount::new(context.config.ica.as_ref().map(|ica| ica.self_id));
-        let ext = if context.config.check_ext() {
-            Some(ExternalBackend::new(&context, &registry, expected_account.clone())?)
-        } else {
+        context.builtin.register(&registry)?;
+        let expected_account = context.expected_account.clone();
+        let ext = if units.is_empty() {
             None
+        } else {
+            Some(ExternalBackend::new(&context, &registry, expected_account.clone(), units)?)
         };
         let py = context
             .config
@@ -76,8 +81,6 @@ impl BotHost {
             py,
             ext,
             accepting: AtomicBool::new(true),
-            fetch_slot: Arc::new(Semaphore::new(1)),
-            command_slots: Arc::new(Semaphore::new(16)),
         }))
     }
 
@@ -133,6 +136,7 @@ impl BotHost {
 
     fn backends(&self) -> impl Iterator<Item = &dyn PluginBackend> {
         [
+            Some(&self.context.builtin as &dyn PluginBackend),
             self.py.as_ref().map(|py| py as &dyn PluginBackend),
             self.ext.as_ref().map(|ext| ext as &dyn PluginBackend),
         ]

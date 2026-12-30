@@ -2,7 +2,7 @@
 use std::{collections::VecDeque, future::pending};
 
 use ica_ext_sdk::{
-    ConnectionState, NewMessage, PluginToHost, Room, SdkError, ShutdownReason, Subscribe,
+    ConnectionState, HostServices, NewMessage, Room, SdkError, ShutdownReason, Subscribe,
 };
 
 use super::*;
@@ -89,8 +89,6 @@ impl PluginHandler for Probe {
 
 struct Fixture {
     manager: Manager,
-    host: HostClient,
-    frames: mpsc::Receiver<Vec<u8>>,
     trace: Arc<Mutex<Trace>>,
 }
 
@@ -128,58 +126,26 @@ impl Fixture {
             serial: mode == "serial",
             load,
         }]);
-        let (host, frames) = HostClient::channel(16);
+        struct TestHost;
+        impl HostServices for TestHost {}
+        let host = HostClient::new(Arc::new(TestHost));
         let ack = serde_json::from_value(serde_json::json!({
             "client_id":"test", "admin_list":[], "rooms":[], "connection":ConnectionState::default()
         }))
         .unwrap();
         manager.start(host.clone(), ack).await;
-        let mut fixture = Self {
-            manager,
-            host,
-            frames,
-            trace,
-        };
-        assert_eq!(fixture.report().await.entries[0].state, "active");
-        fixture
+        assert_eq!(manager.summaries()[0].state, "active");
+        Self { manager, trace }
     }
-
-    async fn report(&mut self) -> SharedReport {
-        let frame = timeout(Duration::from_secs(3), self.frames.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        match serde_json::from_slice(&frame).unwrap() {
-            PluginToHost::SharedReport(report) => report,
-            _ => panic!("子插件不应向根宿主发出升级请求"),
-        }
+    async fn command(&self, action: SharedAction) -> Outcome {
+        self.manager.command("probe", action).await
     }
-
-    async fn command(&mut self, action: SharedAction) -> SharedReport {
-        self.manager
-            .control(
-                self.host.clone(),
-                SharedCommand {
-                    req_id: 9,
-                    id: "probe".into(),
-                    action,
-                },
-            )
-            .await;
-        let report = self.report().await;
-        assert_eq!(report.result.as_ref().unwrap().req_id, 9);
-        report
-    }
-
     async fn stop(&self) {
         self.manager
-            .stop(
-                self.host.clone(),
-                Shutdown {
-                    reason: ShutdownReason::HostExit,
-                    grace_ms: 1000,
-                },
-            )
+            .stop(Shutdown {
+                reason: ShutdownReason::HostExit,
+                grace_ms: 1000,
+            })
             .await;
     }
 }
@@ -204,10 +170,10 @@ fn message(content: &str) -> NewMessage {
 #[tokio::test]
 async fn serial_failure_reconstructs_the_previous_build_with_a_fresh_scope() {
     use Build::{Failed, Old};
-    let mut f = Fixture::start("serial", [Old, Failed]).await;
+    let f = Fixture::start("serial", [Old, Failed]).await;
     let report = f.command(SharedAction::Reload).await;
-    assert!(!report.result.unwrap().ok);
-    assert_eq!(report.entries[0].state, "active");
+    assert!(!report.is_ok());
+    assert_eq!(f.manager.summaries()[0].state, "active");
     let handles: Vec<_> = {
         let trace = f.trace.lock().unwrap();
         assert_eq!(
@@ -240,47 +206,31 @@ async fn serial_failure_reconstructs_the_previous_build_with_a_fresh_scope() {
 #[tokio::test]
 async fn overlap_panic_preserves_routing_and_candidate_sees_current_snapshot() {
     use Build::{Old, Panic};
-    let mut f = Fixture::start("overlap", [Old, Panic]).await;
+    let f = Fixture::start("overlap", [Old, Panic]).await;
     // 同一轮投递超过单代容量的快照，最后一次连接仍需先于所属房间抵达。
     for generation in 1..=80 {
-        f.manager
-            .dispatch(
-                f.host.clone(),
-                Event::ConnectionState(ConnectionState {
-                    account: Some(42),
-                    ready: true,
-                    generation,
-                    ..Default::default()
-                }),
-            )
-            .await;
+        f.manager.dispatch(Event::ConnectionState(ConnectionState {
+            account: Some(42),
+            ready: true,
+            generation,
+            ..Default::default()
+        }));
     }
-    f.manager
-        .dispatch(
-            f.host.clone(),
-            Event::RoomsUpdated {
-                rooms: vec![Room {
-                    room_id: -1,
-                    room_name: "test".into(),
-                    utime: 0,
-                    unread_count: 0,
-                    priority: 0,
-                }],
-            },
-        )
-        .await;
+    f.manager.dispatch(Event::RoomsUpdated {
+        rooms: vec![Room {
+            room_id: -1,
+            room_name: "test".into(),
+            utime: 0,
+            unread_count: 0,
+            priority: 0,
+        }],
+    });
     let report = f.command(SharedAction::Reload).await;
-    assert!(!report.result.unwrap().ok);
-    assert_eq!(report.entries[0].name, "Old");
-    f.manager
-        .dispatch(f.host.clone(), Event::SharedSystem(message("/system")))
-        .await;
-    f.manager
-        .dispatch(f.host.clone(), Event::NewMessage(message("other")))
-        .await;
-    f.manager
-        .dispatch(f.host.clone(), Event::NewMessage(message("/business")))
-        .await;
+    assert!(!report.is_ok());
+    assert_eq!(f.manager.summaries()[0].name, "Old");
+    f.manager.dispatch(Event::SharedSystem(message("/system")));
+    f.manager.dispatch(Event::NewMessage(message("other")));
+    f.manager.dispatch(Event::NewMessage(message("/business")));
     f.stop().await;
     let trace = f.trace.lock().unwrap();
     assert_eq!(trace.messages, ["/business"]);
@@ -301,23 +251,23 @@ async fn overlap_panic_preserves_routing_and_candidate_sees_current_snapshot() {
 
 #[tokio::test]
 async fn self_reload_finishes_the_triggering_callback_without_reloading_the_root() {
-    let mut f = Fixture::start("serial", [Build::Old, Build::New]).await;
-    f.manager
-        .dispatch(f.host.clone(), Event::NewMessage(message("/upgrade")))
-        .await;
-    let report = f.report().await;
-    assert_eq!(report.entries[0].name, "New");
-    assert!(report.result.is_none());
+    let f = Fixture::start("serial", [Build::Old, Build::New]).await;
+    f.manager.dispatch(Event::NewMessage(message("/upgrade")));
+    timeout(Duration::from_secs(3), async {
+        while f.manager.summaries()[0].name != "New" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(f.trace.lock().unwrap().accepted);
     f.stop().await;
 }
 
 #[tokio::test]
 async fn cancelled_event_does_not_quarantine_a_clean_shutdown() {
-    let mut f = Fixture::start("serial", [Build::Old, Build::New]).await;
-    f.manager
-        .dispatch(f.host.clone(), Event::NewMessage(message("/slow")))
-        .await;
+    let f = Fixture::start("serial", [Build::Old, Build::New]).await;
+    f.manager.dispatch(Event::NewMessage(message("/slow")));
     timeout(Duration::from_secs(2), async {
         while f.trace.lock().unwrap().messages.is_empty() {
             tokio::task::yield_now().await;
@@ -326,18 +276,18 @@ async fn cancelled_event_does_not_quarantine_a_clean_shutdown() {
     .await
     .unwrap();
     let result = f.command(SharedAction::Reload).await;
-    assert!(result.result.unwrap().ok);
-    assert_eq!(result.entries[0].name, "New");
+    assert!(result.is_ok());
+    assert_eq!(f.manager.summaries()[0].name, "New");
     f.stop().await;
 }
 
 #[tokio::test]
 async fn timed_out_serial_listener_cannot_be_started_again() {
-    let mut f = Fixture::start("serial", [Build::Stuck, Build::New]).await;
+    let f = Fixture::start("serial", [Build::Stuck, Build::New]).await;
     let report = f.command(SharedAction::Reload).await;
-    assert_eq!(report.entries[0].state, "failed");
-    assert!(!report.result.unwrap().ok);
-    assert!(!f.command(SharedAction::Enable).await.result.unwrap().ok);
+    assert_eq!(f.manager.summaries()[0].state, "failed");
+    assert!(!report.is_ok());
+    assert!(!f.command(SharedAction::Enable).await.is_ok());
     let stale = f.trace.lock().unwrap().ready[0].0.clone();
     assert!(matches!(
         stale.request_reload(None).await,
@@ -356,21 +306,14 @@ async fn host_deadline_revokes_scope_even_when_worker_is_already_draining() {
             tokio::task::yield_now().await;
         }
         f.manager
-            .stop(
-                f.host.clone(),
-                Shutdown {
-                    reason: ShutdownReason::HostExit,
-                    grace_ms: 1,
-                },
-            )
+            .stop(Shutdown {
+                reason: ShutdownReason::HostExit,
+                grace_ms: 1,
+            })
             .await;
         assert!(!stale.scoped_reload_allowed());
     };
-    let disable = f.manager.command(SharedCommand {
-        id: "probe".into(),
-        req_id: 11,
-        action: SharedAction::Disable,
-    });
+    let disable = f.manager.command("probe", SharedAction::Disable);
     let (outcome, ()) = timeout(Duration::from_secs(2), async {
         tokio::join!(disable, stop)
     })
@@ -382,24 +325,24 @@ async fn host_deadline_revokes_scope_even_when_worker_is_already_draining() {
 #[tokio::test]
 async fn services_replace_with_route_and_failed_candidate_cannot_shadow_current_provider() {
     use Build::{Duplicate, New, Old};
-    let mut f = Fixture::start("overlap", [Old, Duplicate, New]).await;
+    let f = Fixture::start("overlap", [Old, Duplicate, New]).await;
     let old = f.trace.lock().unwrap().ready[0].0.clone();
     let borrowed = old.service::<Build>("probe").unwrap();
     assert_eq!(*borrowed, Old);
     assert!(old.service::<Build>("other").is_none());
-    assert!(!f.command(SharedAction::Reload).await.result.unwrap().ok);
+    assert!(!f.command(SharedAction::Reload).await.is_ok());
     assert!(Arc::ptr_eq(
         &borrowed,
         &old.service::<Build>("probe").unwrap()
     ));
-    assert!(f.command(SharedAction::Reload).await.result.unwrap().ok);
+    assert!(f.command(SharedAction::Reload).await.is_ok());
     let new = f.trace.lock().unwrap().ready.last().unwrap().0.clone();
     assert_eq!(*new.service::<Build>("probe").unwrap(), New);
     assert!(old.service::<Build>("probe").is_none());
     assert_eq!(*borrowed, Old);
     new.revoke();
     assert!(f.manager.core.service_snapshot().is_empty());
-    assert!(f.command(SharedAction::Disable).await.result.unwrap().ok);
+    assert!(f.command(SharedAction::Disable).await.is_ok());
     assert!(new.service::<Build>("probe").is_none());
     f.stop().await;
 }

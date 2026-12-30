@@ -6,15 +6,7 @@ enable_ica = true # 是否启用 ica
 enable_matrix = true # 是否启用 matrix
 
 enable_py = true # 是否启用 Python 插件
-enable_ext = false # 是否启用 ICA 外部进程插件；可与 Python 同时启用
-
-# 外部插件与 Python 脚本共用下方 [py].plugin_path，没有 [py] 则使用 ./plugins。
-# 每个外部插件写一个 <id>.plugins.toml；示例见 docs/examples/ds_monitor.plugins.toml。
-# 此处只配置宿主共用的副本目录和默认超时。
-# [ext]
-# shadow_dir = "./.ext_runtime"
-# handshake_timeout_ms = 5000
-# default_drain_timeout_ms = 30000
+# 原生版由程序同目录的 shared.toml 注册动态库，参见 docs/external-plugins.md。
 
 [py]
 

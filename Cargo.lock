@@ -1587,7 +1587,6 @@ dependencies = [
  "futures-util",
  "hex",
  "ica-ext-sdk",
- "libc",
  "md-5",
  "pyo3",
  "reqwest",

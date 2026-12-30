@@ -3,6 +3,7 @@ use std::{collections::HashMap, sync::Mutex};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PluginKind {
+    Builtin,
     Py,
     Ext,
 }
@@ -10,6 +11,7 @@ pub enum PluginKind {
 impl PluginKind {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Builtin => "builtin",
             Self::Py => "py",
             Self::Ext => "ext",
         }

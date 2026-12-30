@@ -10,8 +10,7 @@ use tracing::{Level, event, info};
 use crate::data_struct::tailchat::messages::ReceiveMessage;
 use crate::data_struct::tailchat::status::{BotStatus, UpdateDMConverse};
 
-use crate::commands::{self, Reply, Source};
-use crate::tailchat::client::{emit_join_room, send_message};
+use crate::tailchat::client::emit_join_room;
 
 /// 所有
 pub async fn any_event(event: Event, payload: Payload, _client: Client, _status: Arc<BotStatus>) {
@@ -80,21 +79,7 @@ pub async fn on_message(payload: Payload, client: Client, status: Arc<BotStatus>
         };
         event!(Level::INFO, "tailchat_msg {}", message.to_string().yellow());
 
-        let command = commands::parse(
-            &message.content,
-            Source::Tailchat,
-            host.context.client_id(),
-            message.is_reply(),
-            host.context.config.tailchat().admin_list.contains(&message.sender_id),
-        );
-        let worker = host.clone();
-        commands::dispatch(host, command, move |reply| async move {
-            if let Some(Reply::Text(text)) = reply {
-                send_message(&client, &message.reply_with(&text), &worker.context).await;
-            }
-            worker.dispatch_tailchat_message(&message, &client).await;
-        })
-        .await;
+        host.receive_tailchat_message(message, client).await;
     }
 }
 /// 处理 `msg_delete` 事件。
