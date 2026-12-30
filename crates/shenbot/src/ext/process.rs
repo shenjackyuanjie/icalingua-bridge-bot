@@ -24,7 +24,7 @@ use tokio::{
 
 use self::shadow::RunDirectory;
 
-const STDIN_CAPACITY: usize = 8;
+const STDIN_CAPACITY: usize = 16;
 const READ_BUFFER: usize = 64 * 1024;
 const STDERR_PREFIX: usize = 8 * 1024;
 const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(100);
