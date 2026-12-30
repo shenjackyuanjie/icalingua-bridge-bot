@@ -14,6 +14,7 @@ enum Build {
     Failed,
     Panic,
     Stuck,
+    Duplicate,
 }
 
 #[derive(Default)]
@@ -38,6 +39,14 @@ impl PluginHandler for Probe {
         if self.0 == Build::Panic {
             panic!("模拟候选初始化异常");
         }
+    }
+
+    fn register_services(&self, services: &mut ica_ext_sdk::Services) -> Result<(), &'static str> {
+        services.provide(self.0)?;
+        if self.0 == Build::Duplicate {
+            services.provide(self.0)?;
+        }
+        Ok(())
     }
 
     fn startup_error(&self) -> Option<String> {
@@ -220,6 +229,7 @@ async fn serial_failure_reconstructs_the_previous_build_with_a_fresh_scope() {
         ));
     }
     assert!(handles[2].scoped_reload_allowed());
+    assert_eq!(*handles[2].service::<Build>("probe").unwrap(), Old);
     f.stop().await;
     assert!(matches!(
         handles[2].request_reload(None).await,
@@ -367,4 +377,29 @@ async fn host_deadline_revokes_scope_even_when_worker_is_already_draining() {
     .await
     .unwrap();
     assert!(outcome.is_err());
+}
+
+#[tokio::test]
+async fn services_replace_with_route_and_failed_candidate_cannot_shadow_current_provider() {
+    use Build::{Duplicate, New, Old};
+    let mut f = Fixture::start("overlap", [Old, Duplicate, New]).await;
+    let old = f.trace.lock().unwrap().ready[0].0.clone();
+    let borrowed = old.service::<Build>("probe").unwrap();
+    assert_eq!(*borrowed, Old);
+    assert!(old.service::<Build>("other").is_none());
+    assert!(!f.command(SharedAction::Reload).await.result.unwrap().ok);
+    assert!(Arc::ptr_eq(
+        &borrowed,
+        &old.service::<Build>("probe").unwrap()
+    ));
+    assert!(f.command(SharedAction::Reload).await.result.unwrap().ok);
+    let new = f.trace.lock().unwrap().ready.last().unwrap().0.clone();
+    assert_eq!(*new.service::<Build>("probe").unwrap(), New);
+    assert!(old.service::<Build>("probe").is_none());
+    assert_eq!(*borrowed, Old);
+    new.revoke();
+    assert!(f.manager.core.service_snapshot().is_empty());
+    assert!(f.command(SharedAction::Disable).await.result.unwrap().ok);
+    assert!(new.service::<Build>("probe").is_none());
+    f.stop().await;
 }

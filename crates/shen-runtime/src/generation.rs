@@ -18,9 +18,10 @@ use super::{Factory, Loaded};
 
 pub(super) struct Generation {
     pub manifest: PluginManifest,
+    pub services: Arc<ica_ext_sdk::Services>,
     pub handler: Arc<dyn PluginHandler>,
     pub factory: Factory,
-    scope: Arc<HostClient>,
+    pub(super) scope: Arc<HostClient>,
     pub token: Arc<()>,
     snapshots: Arc<Mutex<Option<Snapshots>>>,
     events: JoinSet<()>,
@@ -41,6 +42,7 @@ impl Generation {
         token: Arc<()>,
     ) -> Self {
         Self {
+            services: Default::default(),
             manifest,
             handler,
             factory,

@@ -186,6 +186,25 @@ impl Core {
         self.registry.lock().unwrap()
     }
 
+    // 仅复制活动代的导出表引用；类型匹配与插件回调均在释放路由锁后执行。
+    fn service_snapshot(&self) -> Vec<(String, Arc<ica_ext_sdk::Services>)> {
+        let registry = self.lock();
+        if registry.closing {
+            return Vec::new();
+        }
+        registry
+            .slots
+            .iter()
+            .filter_map(|slot| {
+                let active = slot.active.as_ref()?;
+                if active.scope.is_revoked() {
+                    return None;
+                }
+                Some((slot.entry.id.clone(), active.services.clone()))
+            })
+            .collect()
+    }
+
     async fn report(&self, host: &HostClient, result: Option<SharedResult>) {
         let _turn = self.reporting.lock().await;
         let entries = self.lock().slots.iter().map(|s| s.entry.clone()).collect();

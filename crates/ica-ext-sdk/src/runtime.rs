@@ -16,9 +16,11 @@ use tokio::{
 
 mod actions;
 mod event;
+mod services;
 mod stdio;
 mod tasks;
 pub use event::{Event, MAX_EVENTS, Snapshots};
+pub use services::Services;
 pub use stdio::{Session, run};
 
 #[derive(Debug, Clone)]
@@ -35,6 +37,11 @@ pub struct PluginManifest {
 #[async_trait::async_trait]
 pub trait PluginHandler: Send + Sync + 'static {
     async fn on_ready(&self, _host: HostClient, _ack: HelloAck) {}
+
+    /// 共享宿主在 on_ready 成功后调用，注册失败则不发布候选。独立进程无跨插件目录。
+    fn register_services(&self, _services: &mut Services) -> Result<(), &'static str> {
+        Ok(())
+    }
 
     /// 共享单元在 on_ready 返回后查询启动失败原因。仅返回可公开的简短描述。
     fn startup_error(&self) -> Option<String> {
@@ -76,6 +83,7 @@ pub struct HostClient {
 
 struct Scope {
     id: String,
+    lookup: Option<services::Lookup>,
     reload: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     queue_timeout: Duration,
     response_timeout: Duration,
@@ -145,11 +153,21 @@ impl HostClient {
         if self.is_scoped() {
             return self.clone();
         }
+        self.new_scope(id, reload, None)
+    }
+
+    fn new_scope(
+        &self,
+        id: String,
+        reload: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        lookup: Option<services::Lookup>,
+    ) -> Self {
         Self {
             inner: self.inner.clone(),
             tasks: Default::default(),
             scope: Some(Arc::new(Scope {
                 id,
+                lookup,
                 reload,
                 queue_timeout: Duration::from_secs(30),
                 // 宿主常规查询 15 秒、发送 30 秒；为长查询和回执传输单独留足余量。
@@ -161,6 +179,13 @@ impl HostClient {
 
     pub fn is_scoped(&self) -> bool {
         self.scope.is_some()
+    }
+
+    /// 作用域撤销后，旧克隆不再提供或发现服务。
+    pub fn is_revoked(&self) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(|scope| *scope.revoked.borrow())
     }
 
     /// 子客户端是否获准请求自身重载。根客户端仍按原宿主协议处理。
@@ -189,12 +214,7 @@ impl HostClient {
     }
 
     fn check_open(&self, pending: &Pending) -> Result<(), SdkError> {
-        if pending.closed
-            || self
-                .scope
-                .as_ref()
-                .is_some_and(|scope| *scope.revoked.borrow())
-        {
+        if pending.closed || self.is_revoked() {
             Err(SdkError::Closed)
         } else {
             Ok(())

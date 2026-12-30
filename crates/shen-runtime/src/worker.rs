@@ -282,7 +282,18 @@ impl Worker {
                 .is_ok()
             }) as Arc<dyn Fn() -> bool + Send + Sync>
         });
-        let scope = Arc::new(self.host.scoped(self.unit().id.clone(), reload));
+        // 直接读取当前路由；服务与业务实例共享一个发布点，不另建全局注册表。
+        let directory = Arc::downgrade(&self.core);
+        let scope = Arc::new(self.host.scoped_with_services(
+            self.unit().id.clone(),
+            reload,
+            move || {
+                directory
+                    .upgrade()
+                    .map(|core| core.service_snapshot())
+                    .unwrap_or_default()
+            },
+        ));
         let mut registry = self.core.lock();
         registry.scopes.retain(|s| s.strong_count() > 0);
         registry.scopes.push(Arc::downgrade(&scope));
@@ -311,16 +322,21 @@ impl Worker {
                 registry.rooms_revision,
             )
         };
-        let next = candidate.as_ref().unwrap();
-        let mut failed = false;
+        let next = candidate.as_mut().unwrap();
+        let mut services = ica_ext_sdk::Services::default();
+        let mut result = Ok(());
         isolated(async {
             next.handler.on_ready(next.host(), ack).await;
-            failed = next.handler.startup_error().is_some();
+            result = if next.handler.startup_error().is_some() {
+                Err("子插件报告启动失败")
+            } else {
+                next.handler.register_services(&mut services)
+            };
         })
         .await?;
-        if failed {
-            return Err("子插件报告启动失败");
-        }
+        result?;
+        next.services = Arc::new(services);
+        let next = candidate.as_ref().unwrap();
         // on_ready 期间仍可能有快照抵达。只补发变化过且订阅的状态，并在同一临界区
         // 完成最终版本核验和路由切换，不会把未就绪的候选暴露给业务事件。
         loop {
