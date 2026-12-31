@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Mutex};
 pub enum PluginKind {
     Builtin,
     Py,
-    Ext,
+    Native,
 }
 
 impl PluginKind {
@@ -13,7 +13,7 @@ impl PluginKind {
         match self {
             Self::Builtin => "builtin",
             Self::Py => "py",
-            Self::Ext => "ext",
+            Self::Native => "native",
         }
     }
 }
@@ -27,7 +27,7 @@ pub struct PluginSummary {
     pub state: Option<&'static str>,
 }
 
-pub(crate) use ica_ext_sdk::SharedAction as PluginAction;
+pub(crate) use ica_ext_sdk::UnitAction as PluginAction;
 
 #[derive(Debug)]
 pub(crate) enum PluginChange {
@@ -45,7 +45,7 @@ pub(crate) trait PluginBackend: Sync {
     async fn change(&self, id: &str, action: PluginAction) -> PluginChange;
 }
 
-/// 仅在后端掌握权威状态时短路；共享子插件以管理回执为准。
+/// 仅在后端掌握权威状态时短路；原生插件以运行时回执为准。
 pub(crate) fn already_applied(action: PluginAction, enabled: bool) -> bool {
     matches!((action, enabled), (PluginAction::Enable, true) | (PluginAction::Disable, false))
 }

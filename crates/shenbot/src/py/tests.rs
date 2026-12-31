@@ -100,16 +100,12 @@ impl Fixture {
         })
     }
     fn dispatch(&self) {
-        self.runtime.block_on(call::call_plugins(
-            &self.host,
-            TaskType::IcaNewMessage,
-            "on_ica_message",
-            || {
+        self.runtime
+            .block_on(call::call_plugins(&self.host, TaskType::IcaNewMessage, || {
                 (FixtureClient {
                     binding: RuntimeBinding::new(&self.host),
                 },)
-            },
-        ));
+            }));
         self.runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), self.host.tasks.wait_all())
                 .await
@@ -176,12 +172,12 @@ fn scenario(name: &str) {
     let fixture = Fixture::new();
     match name {
         "shared_plugin_id" => {
-            use crate::host::plugin::PluginKind::{Ext, Py};
+            use crate::host::plugin::PluginKind::{Native, Py};
             let registry = &fixture.bot.registry;
-            registry.claim("fixture", Ext).unwrap();
+            registry.claim("fixture", Native).unwrap();
             fixture.plugin("fixture", NORMAL_HOOK);
             fixture.load();
-            assert_eq!(registry.owner("fixture"), Some(Ext));
+            assert_eq!(registry.owner("fixture"), Some(Native));
             assert!(
                 !fixture
                     .runtime
@@ -201,7 +197,7 @@ fn scenario(name: &str) {
             assert_eq!(blocked, 1, "内容未变时冷却保持");
             assert_eq!(Fixture::internal_module_count(), 0, "冷却期间不得重新导入");
 
-            registry.release("fixture", Ext);
+            registry.release("fixture", Native);
             fixture.runtime.block_on(storage::scan_plugins(&fixture.host)).unwrap();
             assert_eq!(registry.owner("fixture"), Some(Py));
             let change = fixture
@@ -210,7 +206,7 @@ fn scenario(name: &str) {
             assert!(matches!(change, crate::host::PluginChange::Changed));
             let entries = fixture.runtime.block_on(fixture.bot.plugins());
             assert!(entries.iter().any(|p| p.id == "fixture" && p.kind == Py && !p.enabled));
-            assert_eq!(registry.claim("fixture", Ext), Err(Py), "停用不能抢占原 ID");
+            assert_eq!(registry.claim("fixture", Native), Err(Py), "停用不能抢占原 ID");
             fixture.close();
             assert_eq!(registry.owner("fixture"), None);
         }

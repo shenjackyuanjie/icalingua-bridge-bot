@@ -1,13 +1,12 @@
-//! ICA 消息准备、发送和回执。内置与 Python 动作绑定触发事件的连接代次。
+//! ICA 消息准备、发送、查询和回执。内置与 Python 动作绑定触发事件的连接代次。
 use super::PermissionService;
 use crate::{data_struct::ica::messages, ica::client};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ica_ext_sdk::{Image, SendMessage};
+use ica_ext_sdk::{Image, ImageSource, SendMessage};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
-// 路径与内联附件共享一个独立的解码后总量预算。
+// 路径与内联附件共享一个独立的总量预算。
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -104,6 +103,132 @@ impl MessageService {
         }
     }
 
+    pub(crate) async fn fetch_messages(
+        &self,
+        expected: Option<u64>,
+        room_id: i64,
+        options: Value,
+        timeout: Duration,
+    ) -> Result<(i64, Vec<messages::NewMessage>), String> {
+        self.permission.check_room(room_id)?;
+        let (generation, account, socket) = self.permission.current_client(expected)?;
+        let values = client::bridge::fetch_messages(&socket, room_id, options, timeout).await?;
+        let items = self.finish_query(generation, room_id, values, true)?;
+        Ok((account, items))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn search_messages(
+        &self,
+        expected: Option<u64>,
+        room_id: i64,
+        keyword: &str,
+        offset: usize,
+        sender_id: Option<i64>,
+        start_time: Option<i64>,
+        end_time: Option<i64>,
+        timeout: Duration,
+        allow_cross_room: bool,
+    ) -> Result<(i64, Vec<messages::NewMessage>), String> {
+        if !allow_cross_room || room_id != 0 {
+            self.permission.check_room(room_id)?;
+        }
+        if keyword.is_empty() {
+            return Err("搜索关键词不能为空".into());
+        }
+        let (generation, account, socket) = self.permission.current_client(expected)?;
+        let values = client::bridge::search_messages(
+            &socket, room_id, keyword, offset, sender_id, start_time, end_time, timeout,
+        )
+        .await?;
+        let items = self.finish_query(generation, room_id, values, true)?;
+        Ok((account, items))
+    }
+
+    pub(crate) async fn get_forward_messages(
+        &self,
+        expected: Option<u64>,
+        res_id: &str,
+        file_name: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(i64, Vec<messages::NewMessage>), String> {
+        if res_id.trim().is_empty() {
+            return Err("转发资源 ID 不能为空".into());
+        }
+        let (generation, account, socket) = self.permission.current_client(expected)?;
+        let values =
+            client::bridge::get_forward_messages(&socket, res_id, file_name, timeout).await?;
+        // 合并转发资源 room_id 为 0，不混入真实会话缓存。
+        let items = self.finish_query(generation, 0, values, false)?;
+        Ok((account, items))
+    }
+
+    pub(crate) async fn fetch_messages_by_sender(
+        &self,
+        expected: Option<u64>,
+        room_id: i64,
+        sender_id: i64,
+        offset: usize,
+        snapshot_time: Option<i64>,
+        timeout: Duration,
+    ) -> Result<(i64, Vec<messages::NewMessage>), String> {
+        self.permission.check_room(room_id)?;
+        if sender_id <= 0 {
+            return Err("目标发言人 ID 必须为正数".into());
+        }
+        let (generation, account, socket) = self.permission.current_client(expected)?;
+        let values = client::bridge::fetch_messages_by_sender(
+            &socket,
+            room_id,
+            sender_id,
+            offset,
+            snapshot_time,
+            timeout,
+        )
+        .await?;
+        let items = self.finish_query(generation, room_id, values, true)?;
+        Ok((account, items))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn fetch_messages_around(
+        &self,
+        expected: Option<u64>,
+        room_id: i64,
+        msg_id: &str,
+        before: usize,
+        after: usize,
+        timeout: Duration,
+    ) -> Result<(i64, Vec<messages::NewMessage>), String> {
+        self.permission.check_room(room_id)?;
+        if msg_id.trim().is_empty() {
+            return Err("消息 ID 不能为空".into());
+        }
+        let (generation, account, socket) = self.permission.current_client(expected)?;
+        let values =
+            client::bridge::fetch_messages_around(&socket, room_id, msg_id, before, after, timeout)
+                .await?;
+        let items = self.finish_query(generation, room_id, values, true)?;
+        Ok((account, items))
+    }
+
+    pub(crate) async fn fetch_image_messages(
+        &self,
+        expected: Option<u64>,
+        room_id: i64,
+        offset: usize,
+        end_time: Option<i64>,
+        timeout: Duration,
+    ) -> Result<(i64, Vec<messages::NewMessage>), String> {
+        self.permission.check_room(room_id)?;
+        let (generation, account, socket) = self.permission.current_client(expected)?;
+        let values =
+            client::bridge::fetch_image_messages(&socket, room_id, offset, end_time, timeout)
+                .await?;
+        let items = self.finish_query(generation, room_id, values, true)?;
+        Ok((account, items))
+    }
+
     /// 返回结果与写入缓存共用同一次会话检查，跨房搜索不暴露未授权来源。
     pub(crate) fn finish_query(
         &self,
@@ -167,17 +292,17 @@ fn validate_message(message: &SendMessage) -> Result<(), String> {
         return Err("发送的消息必须包含文字或图片".into());
     }
     for image in &message.images {
-        let has_source = match (&image.path, &image.base64) {
-            (Some(path), None) => !path.as_os_str().is_empty(),
-            (None, Some(data)) => !data.is_empty(),
-            _ => false,
+        let has_source = match &image.source {
+            ImageSource::Bytes(data) => !data.is_empty(),
+            ImageSource::Path(path) => !path.as_os_str().is_empty(),
         };
         if !has_source || image.mime.trim().is_empty() {
-            return Err("图片必须包含 MIME，并且只能提供一个非空的 path 或 base64".into());
+            return Err("图片必须包含 MIME 与非空的字节或路径来源".into());
         }
     }
     Ok(())
 }
+
 async fn read_image(image: Image, remaining: usize) -> Result<(Vec<u8>, String), String> {
     if !image.mime.strip_prefix("image/").is_some_and(|subtype| {
         !subtype.is_empty()
@@ -187,8 +312,9 @@ async fn read_image(image: Image, remaining: usize) -> Result<(Vec<u8>, String),
     }) {
         return Err("图片 MIME 必须为 image/*".into());
     }
-    let data = match (image.path, image.base64) {
-        (Some(path), None) => {
+    let data = match image.source {
+        ImageSource::Bytes(data) => data,
+        ImageSource::Path(path) => {
             if !path.is_absolute() {
                 return Err("图片 path 必须为本机绝对路径".into());
             }
@@ -204,13 +330,6 @@ async fn read_image(image: Image, remaining: usize) -> Result<(Vec<u8>, String),
                 .map_err(|_| "无法读取图片文件")?;
             data
         }
-        (None, Some(encoded)) => {
-            if encoded.len() > remaining.div_ceil(3) * 4 {
-                return Err("图片总大小不能超过 32 MiB".into());
-            }
-            STANDARD.decode(encoded).map_err(|_| "非法的 Base64 图片")?
-        }
-        _ => return Err("图片必须且只能指定 path 或 base64".into()),
     };
     if data.is_empty() || data.len() > remaining {
         return Err("图片不能为空，且图片总大小不能超过 32 MiB".into());

@@ -444,10 +444,18 @@ pub async fn login_slider(payload: Payload, client: Client, state: (Arc<BotHost>
     bridge_event(&payload, &client, &host, generation, "login-slider").await;
 }
 
-/// 兼容 Milky adapter 的额外 `login` 推送，并标记 QQ 已登录。
-pub async fn bridge_login(_payload: Payload, _client: Client, host: Arc<BotHost>) {
-    host.context.update_ica(|status| status.qq_login = true);
-    event!(Level::INFO, "Milky bridge 已登录");
+/// 兼容 Milky adapter 的额外 `login` 推送，并按连接代次标记 QQ 已登录。
+pub async fn bridge_login(_payload: Payload, _client: Client, state: (Arc<BotHost>, u64)) {
+    let (host, generation) = state;
+    if host
+        .context
+        .builtin
+        .permission
+        .update_incoming(generation, |status| status.qq_login = true)
+        .is_some()
+    {
+        event!(Level::INFO, "Milky bridge 已登录");
+    }
 }
 
 /// 处理好友申请、加群申请和群邀请，沿用同一个 Python hook。

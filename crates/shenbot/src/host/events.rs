@@ -1,5 +1,5 @@
 //! 事件路由：同一连接代先通知原生单元，再调用 Python，等待期间不占连接锁。
-use super::{BotHost, ExternalBackend, PyPluginHost};
+use super::{BotHost, NativeBackend, PyPluginHost};
 use crate::{
     data_struct::{
         ica::{MessageId, RoomId, all_rooms::JoinRequestRoom, messages::NewMessage},
@@ -16,7 +16,7 @@ impl BotHost {
     fn route_ica(
         &self,
         generation: u64,
-        native: impl FnOnce(&ExternalBackend),
+        native_fn: impl FnOnce(&NativeBackend),
     ) -> Option<&Arc<PyPluginHost>> {
         if !self.is_accepting() {
             return None;
@@ -28,18 +28,19 @@ impl BotHost {
         {
             return None;
         }
-        if let Some(ext) = &self.ext {
-            native(ext);
+        if let Some(native) = &self.native {
+            native_fn(native);
         }
         self.py.as_ref().filter(|_| self.is_accepting())
     }
+
     pub(crate) async fn dispatch_ica_candidate<T: Clone>(
         &self,
         connection: &ConnectionState<T>,
         generation: u64,
         message: &NewMessage,
     ) {
-        if !self.is_accepting() || (self.ext.is_none() && self.py.is_none()) {
+        if !self.is_accepting() || (self.native.is_none() && self.py.is_none()) {
             return;
         }
         let Some(candidate) =
@@ -47,8 +48,8 @@ impl BotHost {
         else {
             return;
         };
-        if let Some(ext) = &self.ext {
-            ext.dispatch_message_candidate(candidate.clone());
+        if let Some(native) = &self.native {
+            native.dispatch_message_candidate(candidate.clone());
         }
         if let Some(py) = &self.py {
             py.dispatch_ica_candidate_snapshot(&candidate).await;
@@ -63,7 +64,7 @@ impl BotHost {
         generation: u64,
     ) {
         if let Some(py) =
-            self.route_ica(generation, |ext| ext.dispatch_message(generation, message))
+            self.route_ica(generation, |native| native.dispatch_message(generation, message))
         {
             py.dispatch_ica_message(message, client, generation).await;
         }
@@ -72,9 +73,9 @@ impl BotHost {
     /// 广播由当前连接成功写入的房间快照。
     pub(crate) fn dispatch_ica_rooms(&self, generation: u64) {
         if self.is_accepting()
-            && let Some(ext) = &self.ext
+            && let Some(native) = &self.native
         {
-            ext.dispatch_rooms(generation);
+            native.dispatch_rooms(generation);
         }
     }
 
@@ -98,7 +99,7 @@ impl BotHost {
         client: &Client,
     ) {
         if let Some(py) =
-            self.route_ica(generation, |ext| ext.dispatch_delete(generation, room_id, &id))
+            self.route_ica(generation, |native| native.dispatch_delete(generation, room_id, &id))
         {
             py::call::ica_delete_message_py(py, id, client, generation).await;
         }
@@ -112,9 +113,9 @@ impl BotHost {
         id: &str,
         patch: &Value,
     ) {
-        if let Some(py) = self
-            .route_ica(generation, |ext| ext.dispatch_message_updated(generation, room, id, patch))
-        {
+        if let Some(py) = self.route_ica(generation, |native| {
+            native.dispatch_message_updated(generation, room, id, patch)
+        }) {
             py::call::ica_message_updated_py(py, client, generation, room, id, patch).await;
         }
     }
@@ -126,7 +127,7 @@ impl BotHost {
         client: &Client,
     ) {
         if let Some(py) =
-            self.route_ica(generation, |ext| ext.dispatch_join_request(generation, &event))
+            self.route_ica(generation, |native| native.dispatch_join_request(generation, &event))
         {
             py::call::ica_join_request_py(py, event, client, generation).await;
         }

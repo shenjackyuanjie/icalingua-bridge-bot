@@ -1,4 +1,4 @@
-//! 原生插件动作与既有 ICA 连接的适配；不持有 BotHost，避免形成引用环。
+//! 进程内原生插件后端与既有 ICA 服务的适配；不持有 BotHost，避免形成引用环。
 
 use std::{
     sync::{Arc, Mutex},
@@ -6,7 +6,7 @@ use std::{
 };
 
 use ica_ext_sdk::{
-    ConnectionState, DeleteMessage, Event, GroupMember, HelloAck, HostClient, HostServices,
+    ConnectionState, DeleteMessage, Event, GroupMember, HostClient, HostServices, HostSnapshot,
     HostStatus, JoinRequest, LogLevel, MessageCandidate, MessageUpdated, NewMessage, SendMessage,
     Shutdown, ShutdownReason, async_trait,
 };
@@ -17,7 +17,7 @@ use shen_runtime::Manager;
 use crate::{
     context::BotContext,
     data_struct::ica::{all_rooms, messages},
-    ica::{client, connection::Connection},
+    ica::connection::Connection,
 };
 
 use super::{
@@ -25,15 +25,15 @@ use super::{
     plugin::{PluginBackend, PluginKind, PluginRegistry, PluginSummary},
 };
 
-pub(super) struct ExternalBackend {
+pub(super) struct NativeBackend {
     core: Arc<Manager>,
     services: Arc<IcaServices>,
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 #[async_trait]
-impl PluginBackend for ExternalBackend {
-    fn kind(&self) -> PluginKind { PluginKind::Ext }
+impl PluginBackend for NativeBackend {
+    fn kind(&self) -> PluginKind { PluginKind::Native }
 
     async fn append_plugins(&self, plugins: &mut Vec<PluginSummary>) {
         plugins.extend(self.core.summaries().into_iter().map(|entry| PluginSummary {
@@ -41,13 +41,7 @@ impl PluginBackend for ExternalBackend {
             id: entry.id,
             kind: self.kind(),
             enabled: entry.enabled,
-            state: Some(match entry.state.as_str() {
-                "stopped" => "停止",
-                "starting" => "启动中",
-                "active" => "活动",
-                "draining" => "排空中",
-                _ => "失败",
-            }),
+            state: Some(entry.state.label()),
         }));
     }
 
@@ -60,7 +54,7 @@ impl PluginBackend for ExternalBackend {
     }
 }
 
-impl ExternalBackend {
+impl NativeBackend {
     pub(super) fn new(
         context: &Arc<BotContext>,
         registry: &PluginRegistry,
@@ -68,8 +62,8 @@ impl ExternalBackend {
     ) -> anyhow::Result<Self> {
         for id in units.iter().map(|unit| unit.id.as_str()) {
             registry
-                .claim(id, PluginKind::Ext)
-                .map_err(|_| anyhow::anyhow!("外部插件 ID 重复：{id}"))?;
+                .claim(id, PluginKind::Native)
+                .map_err(|_| anyhow::anyhow!("原生插件 ID 重复：{id}"))?;
         }
         let services = Arc::new(IcaServices::new(context.clone()));
         let core = Arc::new(Manager::with_services(units, context.builtin.services()));
@@ -82,9 +76,9 @@ impl ExternalBackend {
 
     pub(super) async fn start(&self) {
         self.core
-            .start(HostClient::new(self.services.clone()), self.services.hello_ack().await)
+            .start(HostClient::new(self.services.clone()), self.services.host_snapshot())
             .await;
-        let mut watcher = self.watcher.lock().expect("外部插件连接观察器锁被污染");
+        let mut watcher = self.watcher.lock().expect("原生插件连接观察器锁被污染");
         if watcher.is_none() {
             *watcher = Some(self.services.watch(&self.core));
         }
@@ -93,7 +87,7 @@ impl ExternalBackend {
     pub(super) fn stop_accepting(&self) { self.core.stop_accepting(); }
 
     pub(super) async fn shutdown(&self) {
-        let watcher = self.watcher.lock().expect("外部插件连接观察器锁被污染").take();
+        let watcher = self.watcher.lock().expect("原生插件连接观察器锁被污染").take();
         if let Some(watcher) = watcher {
             watcher.abort();
             let _ = watcher.await;
@@ -109,7 +103,7 @@ impl ExternalBackend {
     pub(super) fn dispatch_message(&self, generation: u64, message: &messages::NewMessage) {
         if let Some(snapshot) = self.services.message(generation, message) {
             self.core.dispatch(if message.msg.system {
-                Event::SharedSystem(snapshot)
+                Event::SystemMessage(snapshot)
             } else {
                 Event::NewMessage(snapshot)
             });
@@ -158,7 +152,7 @@ impl ExternalBackend {
     }
 }
 
-impl Drop for ExternalBackend {
+impl Drop for NativeBackend {
     fn drop(&mut self) {
         if let Some(watcher) =
             self.watcher.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take()
@@ -171,40 +165,26 @@ impl Drop for ExternalBackend {
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct IcaServices {
-    logger: tokio::sync::mpsc::Sender<(String, LogLevel, String)>,
     context: Arc<BotContext>,
 }
 
 impl IcaServices {
-    fn new(context: Arc<BotContext>) -> Self {
-        // tracing 回调内不能再次设置线程分发器。日志不阻塞事件，最后一个发送端释放后退出。
-        let (logger, mut logs) = tokio::sync::mpsc::channel::<(String, LogLevel, String)>(128);
-        context.runtime.spawn(async move {
-            while let Some((id, level, message)) = logs.recv().await {
-                match level {
-                    LogLevel::Debug => tracing::debug!(plugin = id, ?message),
-                    LogLevel::Info => tracing::info!(plugin = id, ?message),
-                    LogLevel::Warn => tracing::warn!(plugin = id, ?message),
-                    LogLevel::Error => tracing::error!(plugin = id, ?message),
-                }
-            }
-        });
-        Self { logger, context }
-    }
+    fn new(context: Arc<BotContext>) -> Self { Self { context } }
 
     fn connection(&self) -> &Connection<Client> { &self.context.ica_connection }
 
     /// 复用不轮询的连接观察器。断线时推送离线及空房间，重连只发布新代快照。
-    pub(super) fn watch(self: &Arc<Self>, ext: &Arc<Manager>) -> tokio::task::JoinHandle<()> {
+    pub(super) fn watch(self: &Arc<Self>, runtime: &Arc<Manager>) -> tokio::task::JoinHandle<()> {
         let mut updates = self.connection().subscribe();
         let services = Arc::downgrade(self);
-        let ext = Arc::downgrade(ext);
+        let runtime = Arc::downgrade(runtime);
         tokio::spawn(async move {
             let mut last = None;
             loop {
                 let current = updates.borrow_and_update().clone();
                 {
-                    let (Some(services), Some(ext)) = (services.upgrade(), ext.upgrade()) else {
+                    let (Some(services), Some(runtime)) = (services.upgrade(), runtime.upgrade())
+                    else {
                         break;
                     };
                     let state = services.state(&current);
@@ -214,9 +194,9 @@ impl IcaServices {
                             last.map_or(state.ready, |(generation, ready, _, _)| {
                                 generation != current.generation || ready != state.ready
                             });
-                        ext.dispatch(Event::ConnectionState(state));
+                        runtime.dispatch(Event::ConnectionState(state));
                         if rooms_changed {
-                            ext.dispatch(Event::RoomsUpdated {
+                            runtime.dispatch(Event::RoomsUpdated {
                                 rooms: services
                                     .context
                                     .builtin
@@ -282,6 +262,10 @@ impl IcaServices {
 
     fn message_snapshot(&self, account: i64, value: &messages::NewMessage) -> NewMessage {
         crate::builtin::message_snapshot(&self.context.builtin.permission, account, value)
+    }
+
+    fn map_messages(&self, account: i64, messages: Vec<messages::NewMessage>) -> Vec<NewMessage> {
+        messages.iter().map(|message| self.message_snapshot(account, message)).collect()
     }
 
     pub(super) fn join_request(
@@ -359,21 +343,7 @@ impl IcaServices {
             .map_or(&[], |config| config.admin_list.as_slice())
     }
 
-    fn decode_and_cache_query(
-        &self,
-        generation: u64,
-        account: i64,
-        room_id: i64,
-        values: Vec<Value>,
-    ) -> Result<Vec<NewMessage>, String> {
-        let messages =
-            self.context.builtin.message.finish_query(generation, room_id, values, true)?;
-        Ok(messages.iter().map(|message| self.message_snapshot(account, message)).collect())
-    }
-}
-
-impl IcaServices {
-    async fn hello_ack(&self) -> HelloAck {
+    fn host_snapshot(&self) -> HostSnapshot {
         let current = self.connection().current();
         let startup_time_ms = self
             .context
@@ -382,7 +352,7 @@ impl IcaServices {
             .ok()
             .and_then(|duration| i64::try_from(duration.as_millis()).ok())
             .unwrap_or(0);
-        HelloAck {
+        HostSnapshot {
             client_id: self.context.client_id().to_owned(),
             connection: self.state(&current),
             self_id: self.context.expected_account.get(),
@@ -395,11 +365,20 @@ impl IcaServices {
         }
     }
 }
+
 #[async_trait]
 impl HostServices for IcaServices {
     fn log(&self, id: &str, level: LogLevel, message: String) {
-        let _ = self.logger.try_send((id.to_owned(), level, message));
+        // 插件日志可能在自定义 tracing subscriber 的回调中触发；直接投递宿主默认分发器
+        // 避免额外后台任务与通道静默丢日志。
+        match level {
+            LogLevel::Debug => tracing::debug!(plugin = id, ?message),
+            LogLevel::Info => tracing::info!(plugin = id, ?message),
+            LogLevel::Warn => tracing::warn!(plugin = id, ?message),
+            LogLevel::Error => tracing::error!(plugin = id, ?message),
+        }
     }
+
     async fn send_message(&self, action: SendMessage) -> Result<(), String> {
         self.context.builtin.message.send_message(action).await
     }
@@ -429,16 +408,13 @@ impl HostServices for IcaServices {
         room_id: i64,
         options: Option<Value>,
     ) -> Result<Vec<NewMessage>, String> {
-        self.context.builtin.permission.check_room(room_id)?;
-        let (generation, account, socket) = self.context.builtin.permission.current_client(None)?;
-        let values = client::bridge::fetch_messages(
-            &socket,
-            room_id,
-            options.unwrap_or_else(|| json!({})),
-            QUERY_TIMEOUT,
-        )
-        .await?;
-        self.decode_and_cache_query(generation, account, room_id, values)
+        let (account, items) = self
+            .context
+            .builtin
+            .message
+            .fetch_messages(None, room_id, options.unwrap_or_else(|| json!({})), QUERY_TIMEOUT)
+            .await?;
+        Ok(self.map_messages(account, items))
     }
 
     async fn search_messages(
@@ -450,23 +426,23 @@ impl HostServices for IcaServices {
         start_time: Option<i64>,
         end_time: Option<i64>,
     ) -> Result<Vec<NewMessage>, String> {
-        self.context.builtin.permission.check_room(room_id)?;
-        if keyword.is_empty() {
-            return Err("搜索关键词不能为空".into());
-        }
-        let (generation, account, socket) = self.context.builtin.permission.current_client(None)?;
-        let values = client::bridge::search_messages(
-            &socket,
-            room_id,
-            &keyword,
-            offset,
-            sender_id,
-            start_time,
-            end_time,
-            QUERY_TIMEOUT,
-        )
-        .await?;
-        self.decode_and_cache_query(generation, account, room_id, values)
+        let (account, items) = self
+            .context
+            .builtin
+            .message
+            .search_messages(
+                None,
+                room_id,
+                &keyword,
+                offset,
+                sender_id,
+                start_time,
+                end_time,
+                QUERY_TIMEOUT,
+                false,
+            )
+            .await?;
+        Ok(self.map_messages(account, items))
     }
 
     async fn query_host_status(&self) -> Result<HostStatus, String> {
@@ -498,20 +474,13 @@ impl HostServices for IcaServices {
         res_id: String,
         file_name: Option<String>,
     ) -> Result<Vec<NewMessage>, String> {
-        if res_id.trim().is_empty() {
-            return Err("转发资源 ID 不能为空".into());
-        }
-        let (generation, account, socket) = self.context.builtin.permission.current_client(None)?;
-        let values = client::bridge::get_forward_messages(
-            &socket,
-            &res_id,
-            file_name.as_deref(),
-            QUERY_TIMEOUT,
-        )
-        .await?;
-        // 合并转发资源 room_id 为 0，不混入真实会话缓存。
-        let messages = self.context.builtin.message.finish_query(generation, 0, values, false)?;
-        Ok(messages.iter().map(|message| self.message_snapshot(account, message)).collect())
+        let (account, items) = self
+            .context
+            .builtin
+            .message
+            .get_forward_messages(None, &res_id, file_name.as_deref(), QUERY_TIMEOUT)
+            .await?;
+        Ok(self.map_messages(account, items))
     }
 
     async fn fetch_messages_by_sender(
@@ -521,21 +490,20 @@ impl HostServices for IcaServices {
         offset: usize,
         snapshot_time: Option<i64>,
     ) -> Result<Vec<NewMessage>, String> {
-        self.context.builtin.permission.check_room(room_id)?;
-        if sender_id <= 0 {
-            return Err("目标发言人 ID 必须为正数".into());
-        }
-        let (generation, account, socket) = self.context.builtin.permission.current_client(None)?;
-        let values = client::bridge::fetch_messages_by_sender(
-            &socket,
-            room_id,
-            sender_id,
-            offset,
-            snapshot_time,
-            QUERY_TIMEOUT,
-        )
-        .await?;
-        self.decode_and_cache_query(generation, account, room_id, values)
+        let (account, items) = self
+            .context
+            .builtin
+            .message
+            .fetch_messages_by_sender(
+                None,
+                room_id,
+                sender_id,
+                offset,
+                snapshot_time,
+                QUERY_TIMEOUT,
+            )
+            .await?;
+        Ok(self.map_messages(account, items))
     }
 
     async fn fetch_messages_around(
@@ -545,21 +513,13 @@ impl HostServices for IcaServices {
         before: usize,
         after: usize,
     ) -> Result<Vec<NewMessage>, String> {
-        self.context.builtin.permission.check_room(room_id)?;
-        if msg_id.trim().is_empty() {
-            return Err("消息 ID 不能为空".into());
-        }
-        let (generation, account, socket) = self.context.builtin.permission.current_client(None)?;
-        let values = client::bridge::fetch_messages_around(
-            &socket,
-            room_id,
-            &msg_id,
-            before,
-            after,
-            QUERY_TIMEOUT,
-        )
-        .await?;
-        self.decode_and_cache_query(generation, account, room_id, values)
+        let (account, items) = self
+            .context
+            .builtin
+            .message
+            .fetch_messages_around(None, room_id, &msg_id, before, after, QUERY_TIMEOUT)
+            .await?;
+        Ok(self.map_messages(account, items))
     }
 
     async fn fetch_image_messages(
@@ -568,12 +528,13 @@ impl HostServices for IcaServices {
         offset: usize,
         end_time: Option<i64>,
     ) -> Result<Vec<NewMessage>, String> {
-        self.context.builtin.permission.check_room(room_id)?;
-        let (generation, account, socket) = self.context.builtin.permission.current_client(None)?;
-        let values =
-            client::bridge::fetch_image_messages(&socket, room_id, offset, end_time, QUERY_TIMEOUT)
-                .await?;
-        self.decode_and_cache_query(generation, account, room_id, values)
+        let (account, items) = self
+            .context
+            .builtin
+            .message
+            .fetch_image_messages(None, room_id, offset, end_time, QUERY_TIMEOUT)
+            .await?;
+        Ok(self.map_messages(account, items))
     }
 
     async fn get_loaded_messages(
@@ -615,7 +576,10 @@ impl HostServices for IcaServices {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{BotConfig, IcaConfig};
+    use crate::{
+        config::{BotConfig, IcaConfig},
+        ica::client,
+    };
 
     fn test_services(allow_rooms: Option<Vec<i64>>, self_id: i64) -> IcaServices {
         let config = BotConfig {
@@ -699,7 +663,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hello_ack_host_status_loaded_cache_and_candidate_guards_align_with_context() {
+    async fn host_snapshot_status_cache_and_candidate_guards_align_with_context() {
         let config = BotConfig {
             enable_ica: true,
             ica: Some(IcaConfig {
@@ -742,12 +706,12 @@ mod tests {
         });
         let services = IcaServices::new(context);
 
-        let ack = services.hello_ack().await;
-        assert_eq!(ack.host_version, crate::VERSION);
-        assert_eq!(ack.ica_version, crate::ICA_VERSION);
-        assert!(ack.version_str.contains(crate::VERSION));
-        assert!(ack.startup_time_ms > 0);
-        assert_eq!(ack.connection.generation, 0);
+        let snapshot = services.host_snapshot();
+        assert_eq!(snapshot.host_version, crate::VERSION);
+        assert_eq!(snapshot.ica_version, crate::ICA_VERSION);
+        assert!(snapshot.version_str.contains(crate::VERSION));
+        assert!(snapshot.startup_time_ms > 0);
+        assert_eq!(snapshot.connection.generation, 0);
 
         let status = services.query_host_status().await.unwrap();
         assert!(status.qq_login);
@@ -798,16 +762,8 @@ mod tests {
             account: 20002,
             ..valid_candidate.clone()
         };
-        assert!(services.message_candidate(&current, wrong_account.clone()).is_none());
-
-        let unbound = test_services(None, 0);
+        assert!(services.message_candidate(&current, wrong_account).is_none());
         current.online = false;
-        current.account = Some(wrong_account.account);
-        assert!(unbound.message_candidate(&current, wrong_account).is_none());
-        assert_eq!(unbound.hello_ack().await.self_id, None);
-        current.online = true;
-        current.account = Some(valid_candidate.account);
-        assert!(unbound.message_candidate(&current, valid_candidate).is_some());
-        assert_eq!(unbound.hello_ack().await.self_id, Some(10001));
+        assert!(services.message_candidate(&current, valid_candidate).is_none());
     }
 }

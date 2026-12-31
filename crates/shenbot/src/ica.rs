@@ -21,7 +21,7 @@ use tracing::{Level, event, span};
 
 use crate::StopGetter;
 use crate::config::IcaConfig;
-use crate::error::{ClientResult, IcaError};
+use crate::error::IcaError;
 
 pub const ICA_PROTOCOL_VERSION: &str = "2.26.10";
 const MAX_RECONNECT_ATTEMPTS: usize = 5;
@@ -274,7 +274,7 @@ fn build_client(
         )
         .on("login-error", crate::async_callback_with_state!(events::login_error, state))
         .on("login-slider", crate::async_callback_with_state!(events::login_slider, state))
-        .on("login", crate::async_callback_with_state!(events::bridge_login, host))
+        .on("login", crate::async_callback_with_state!(events::bridge_login, state))
 }
 
 /// 监督 ICA 连接，处理停止、断线重连和不可恢复的 bridge 错误。
@@ -282,7 +282,7 @@ pub async fn start_ica(
     config: &IcaConfig,
     mut stop_receiver: StopGetter,
     host: Arc<BotHost>,
-) -> ClientResult<(), IcaError> {
+) -> Result<(), IcaError> {
     let span = span!(Level::INFO, "Icalingua Client");
     let _enter = span.enter();
     event!(Level::INFO, "ica-async-rs v{} initing", crate::ICA_VERSION);

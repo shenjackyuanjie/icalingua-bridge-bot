@@ -176,10 +176,12 @@ impl IcaConnectionWatchPy {
                         {
                             return Err(failed("ICA_PLUGIN_GENERATION_STALE"));
                         }
+                        if host.context.builtin.permission.check_room(room_id).is_err() {
+                            return Err(failed("ICA_ROOM_NOT_ALLOWED"));
+                        }
                         let current = host.context.ica_connection.current();
-                        if !current.ready()
-                            || current.generation != generation
-                            || current.account != Some(account)
+                        if current.generation != generation
+                            || host.context.expected_account.ready(&current) != Some(account)
                         {
                             return Err(failed("ICA_CONNECTION_STALE"));
                         }

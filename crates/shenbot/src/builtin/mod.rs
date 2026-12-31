@@ -21,7 +21,6 @@ use crate::{
         plugin::{PluginBackend, PluginKind, PluginRegistry, PluginSummary},
     },
 };
-pub(crate) use commands::help;
 pub use message::MessageService;
 pub(crate) use permission::ExpectedAccount;
 pub use permission::PermissionService;

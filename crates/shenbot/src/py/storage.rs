@@ -392,7 +392,7 @@ async fn scan(
                     && blake3::hash(&content) == blocked_hash
                     && matches!(
                         host.registry.owner(&blocked_id),
-                        Some(PluginKind::Ext | PluginKind::Builtin)
+                        Some(PluginKind::Native | PluginKind::Builtin)
                     )
                 {
                     continue;

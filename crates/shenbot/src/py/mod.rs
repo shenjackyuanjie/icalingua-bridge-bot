@@ -5,7 +5,6 @@ pub mod class;
 pub mod consts;
 mod errors;
 pub mod host;
-pub mod ica_input;
 pub mod init;
 pub mod json;
 pub mod limits;

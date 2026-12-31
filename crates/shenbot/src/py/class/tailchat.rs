@@ -3,14 +3,12 @@
 use std::time::SystemTime;
 
 use pyo3::prelude::*;
-
-use pyo3::exceptions::PyRuntimeError;
 use rust_socketio::asynchronous::Client;
 use tracing::{debug, info, warn};
 
 use crate::data_struct::tailchat::messages::{ReceiveMessage, SendingFile, SendingMessage};
 use crate::data_struct::tailchat::{ConverseId, GroupId, MessageId, UserId};
-use crate::py::{binding::RuntimeBinding, host::PluginHost, storage};
+use crate::py::{binding::RuntimeBinding, class, host::PluginHost};
 use crate::tailchat::client::send_message;
 use std::sync::Arc;
 
@@ -30,11 +28,6 @@ impl TailchatClientPy {
         }
     }
 }
-
-#[pyclass]
-#[pyo3(name = "TailchatStatus")]
-/// 预留?
-pub struct TailchatStatusPy {}
 
 #[pyclass]
 #[pyo3(name = "TailchatReceiveMessage")]
@@ -105,21 +98,13 @@ impl TailchatClientPy {
     /// 重新加载插件状态
     /// 返回是否成功
     pub fn sync_status_from_file(&self, py: Python<'_>) -> PyResult<()> {
-        self.binding
-            .with_host(py, |host| {
-                host.context.runtime.block_on(storage::sync_status_from_file(host))
-            })?
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        class::sync_status_from_file(&self.binding, py)
     }
 
     /// 同步状态到配置文件
     /// 这样关闭的时候就会保存状态
     pub fn sync_status_to_file(&self, py: Python<'_>) -> PyResult<()> {
-        self.binding
-            .with_host(py, |host| {
-                host.context.runtime.block_on(storage::sync_status_to_file(host))
-            })?
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        class::sync_status_to_file(&self.binding, py)
     }
 
     /// 设置某个插件的状态
@@ -129,37 +114,19 @@ impl TailchatClientPy {
         plugin_name: String,
         status: bool,
     ) -> PyResult<()> {
-        self.binding
-            .with_host(py, |host| {
-                host.context.runtime.block_on(storage::set_plugin_status(
-                    host,
-                    &plugin_name,
-                    status,
-                ))
-            })?
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        class::set_plugin_status(&self.binding, py, &plugin_name, status)
     }
 
     /// 返回 `plugin_status` 对应的数据。
     pub fn get_plugin_status(&self, py: Python<'_>, plugin_name: String) -> Option<bool> {
-        self.binding
-            .with_host(py, |host| host.storage.blocking_lock().get_status(&plugin_name))
-            .ok()
-            .flatten()
+        class::get_plugin_status(&self.binding, py, &plugin_name)
     }
 
     /// 重新加载插件
     ///
     /// 返回是否成功
     pub fn reload_plugin(&self, py: Python<'_>, plugin_name: String) -> bool {
-        self.binding
-            .with_host(py, |host| {
-                host.context
-                    .runtime
-                    .block_on(storage::reload_plugin(host, &plugin_name))
-                    .is_ok()
-            })
-            .unwrap_or(false)
+        class::reload_plugin(&self.binding, py, &plugin_name)
     }
 
     #[pyo3(signature = (content, converse_id, group_id = None))]

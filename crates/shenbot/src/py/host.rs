@@ -102,7 +102,7 @@ impl PluginHost {
     }
 
     pub async fn dispatch_ica_candidate_snapshot(self: &Arc<Self>, candidate: &MessageCandidate) {
-        let snapshot = super::ica_input::to_json_value(candidate);
+        let snapshot = serde_json::to_value(candidate).expect("MessageCandidate 序列化不应失败");
         super::call::ica_message_candidate_py(self, &snapshot).await;
     }
 

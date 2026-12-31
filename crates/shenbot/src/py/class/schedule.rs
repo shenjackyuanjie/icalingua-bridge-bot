@@ -45,13 +45,19 @@ impl SchedulerPy {
             let task = host.context.runtime.spawn(async move {
                 let _ticket = ticket;
                 if gate_rx.await.is_err() { return; }
-                // on_load 的候选代和回退旧代都只在提交 Active 后开始计时。
+                // on_load 的候选代和回退旧代都只在提交 Active 后开始计时；通过生命周期通知唤醒而非轮询。
+                let mut lifecycle = worker.lifecycle_changed.subscribe();
                 loop {
+                    lifecycle.borrow_and_update();
                     let state = worker.storage.lock().await.storage.get(&identity.plugin_id)
                         .map(|p| (p.state(), p.generation()));
                     match state {
                         Some((LifecycleState::Active, generation)) if generation == identity.generation => break,
-                        Some((LifecycleState::Draining, generation)) if generation == identity.generation || generation.saturating_add(1) == identity.generation => tokio::time::sleep(Duration::from_millis(10)).await,
+                        Some((LifecycleState::Draining, generation)) if generation == identity.generation || generation.saturating_add(1) == identity.generation => {
+                            if lifecycle.changed().await.is_err() {
+                                return;
+                            }
+                        }
                         _ => return,
                     }
                 }

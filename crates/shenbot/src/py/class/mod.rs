@@ -13,79 +13,74 @@ pub mod schedule;
 pub mod tailchat;
 
 use pyo3::{
-    Bound, IntoPyObject, PyAny, PyRef, PyResult, Python, pyclass, pyfunction, pymethods, pymodule,
-    types::{PyBool, PyModule, PyModuleMethods, PyString},
+    Bound, PyResult, Python,
+    exceptions::PyRuntimeError,
+    pyfunction, pymodule,
+    types::{PyModule, PyModuleMethods},
     wrap_pyfunction,
 };
-use toml::Value as TomlValue;
 use tracing::{Level, event};
 
-// #[derive(Clone)]
-#[pyclass]
-#[pyo3(name = "ConfigData")]
-pub struct ConfigDataPy {
-    pub data: TomlValue,
+use crate::py::{binding::RuntimeBinding, storage};
+
+pub(super) fn sync_status_from_file(binding: &RuntimeBinding, py: Python<'_>) -> PyResult<()> {
+    binding
+        .with_host(py, |host| host.context.runtime.block_on(storage::sync_status_from_file(host)))?
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))
 }
 
-#[pymethods]
-impl ConfigDataPy {
-    /// 按键名读取 Python 配置项。
-    pub fn __getitem__(self_: PyRef<'_, Self>, key: String) -> Option<Bound<'_, PyAny>> {
-        match self_.data.get(&key) {
-            Some(value) => match value {
-                TomlValue::String(s) => Some(PyString::new(self_.py(), s).into_any()),
-                TomlValue::Integer(i) => Some(i.into_pyobject(self_.py()).unwrap().into_any()),
-                TomlValue::Float(f) => Some(f.into_pyobject(self_.py()).unwrap().into_any()),
-                TomlValue::Boolean(b) => {
-                    let py_value = PyBool::new(self_.py(), *b);
-                    Some(py_value.as_any().clone())
-                }
-                TomlValue::Array(a) => {
-                    let new_self = Self::new(TomlValue::Array(a.clone()));
-                    let py_value = new_self.into_pyobject(self_.py()).unwrap().into_any();
-                    Some(py_value)
-                }
-                TomlValue::Table(t) => {
-                    let new_self = Self::new(TomlValue::Table(t.clone()));
-                    let py_value = new_self.into_pyobject(self_.py()).unwrap().into_any();
-                    Some(py_value)
-                }
-                _ => None,
-            },
-            None => None,
-        }
-    }
-    /// 判断配置是否包含指定键。
-    pub fn have_key(&self, key: String) -> bool { self.data.get(&key).is_some() }
+pub(super) fn sync_status_to_file(binding: &RuntimeBinding, py: Python<'_>) -> PyResult<()> {
+    binding
+        .with_host(py, |host| host.context.runtime.block_on(storage::sync_status_to_file(host)))?
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))
 }
 
-impl ConfigDataPy {
-    /// 创建并初始化对应的数据结构。
-    pub fn new(data: TomlValue) -> Self { Self { data } }
+pub(super) fn set_plugin_status(
+    binding: &RuntimeBinding,
+    py: Python<'_>,
+    plugin_name: &str,
+    status: bool,
+) -> PyResult<()> {
+    binding
+        .with_host(py, |host| {
+            host.context
+                .runtime
+                .block_on(storage::set_plugin_status(host, plugin_name, status))
+        })?
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+}
+
+pub(super) fn get_plugin_status(
+    binding: &RuntimeBinding,
+    py: Python<'_>,
+    plugin_name: &str,
+) -> Option<bool> {
+    binding
+        .with_host(py, |host| host.storage.blocking_lock().get_status(plugin_name))
+        .ok()
+        .flatten()
+}
+
+pub(super) fn reload_plugin(binding: &RuntimeBinding, py: Python<'_>, plugin_name: &str) -> bool {
+    binding
+        .with_host(py, |host| {
+            host.context.runtime.block_on(storage::reload_plugin(host, plugin_name)).is_ok()
+        })
+        .unwrap_or(false)
 }
 
 #[pyfunction]
 #[pyo3(name = "python_plugin_path")]
 /// 返回 Python 插件目录。
 fn python_plugin_path(py: Python<'_>) -> PyResult<String> {
-    Ok(crate::py::binding::RuntimeBinding::from_module(py)?
-        .context
-        .config
-        .py()
-        .plugin_path
-        .clone())
+    Ok(RuntimeBinding::from_module(py)?.context.config.py().plugin_path.clone())
 }
 
 #[pyfunction]
 #[pyo3(name = "python_config_path")]
 /// 返回 Python 插件配置目录。
 fn python_config_path(py: Python<'_>) -> PyResult<String> {
-    Ok(crate::py::binding::RuntimeBinding::from_module(py)?
-        .context
-        .config
-        .py()
-        .config_path
-        .clone())
+    Ok(RuntimeBinding::from_module(py)?.context.config.py().config_path.clone())
 }
 
 #[pyfunction]
@@ -125,22 +120,20 @@ fn rs_api_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(warn, m)?)?;
     m.add_class::<ica_connection::IcaConnectionStatePy>()?;
     m.add_class::<ica_connection::IcaConnectionWatchPy>()?;
-    m.add_class::<ConfigDataPy>()?;
     m.add_class::<config::ConfigStoragePy>()?;
     m.add_class::<manifest::PluginManifestPy>()?;
     m.add_class::<schedule::SchedulerPy>()?;
     // ica define
     m.add_class::<ica::NewMessagePy>()?;
-    m.add_class::<ica::ReplyMessagePy>()?;
     m.add_class::<ica::DeleteMessagePy>()?;
     m.add_class::<ica::SendMessagePy>()?;
     m.add_class::<ica::IcaRoomPy>()?;
     m.add_class::<ica::IcaGroupMemberPy>()?;
+    m.add_class::<ica::IcaStatusPy>()?;
     // tailchat define
     m.add_class::<tailchat::TailchatReceiveMessagePy>()?;
     m.add_class::<tailchat::TailchatSendingMessagePy>()?;
     m.add_class::<tailchat::TailchatClientPy>()?;
-    m.add_class::<tailchat::TailchatStatusPy>()?;
 
     Ok(())
 }
@@ -148,12 +141,9 @@ fn rs_api_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// 在 python 初始化之前注册所有需要的类
 ///
 /// WARNING: 这个函数需要在 Python 初始化之前调用，否则会导致报错
-///
-/// (pyo3 提供的宏会检查一遍, 不过我这里就直接用原始形式了)
 pub fn regist_class() {
     event!(Level::INFO, "向 Python 注册 Rust 侧模块/函数");
     unsafe {
-        // 单纯没用 macro 而已
         pyo3::ffi::PyImport_AppendInittab(
             rs_api_module::__PYO3_NAME.as_ptr(),
             Some(rs_api_module::__pyo3_init),

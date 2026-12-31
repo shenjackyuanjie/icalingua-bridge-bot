@@ -17,9 +17,9 @@ use crate::data_struct::ica::{MessageId, RoomId, UserId};
 use crate::ica::client::{bridge, files};
 use crate::py::{
     binding::RuntimeBinding,
+    class,
     host::PluginHost,
     json::{json_to_py, py_to_json},
-    storage,
 };
 
 use super::{
@@ -144,7 +144,14 @@ impl IcaStatusPy {
     /// 获取所有管理员
     ///
     /// 添加自 2.0.1
-    pub fn get_admins(&self) -> Vec<UserId> { self.binding.context.config.ica().admin_list.clone() }
+    pub fn get_admins(&self) -> Vec<UserId> {
+        self.binding
+            .context
+            .config
+            .ica
+            .as_ref()
+            .map_or_else(Vec::new, |ica| ica.admin_list.clone())
+    }
     #[getter]
     /// 获取所有被屏蔽的人
     ///
@@ -152,7 +159,12 @@ impl IcaStatusPy {
     ///
     /// 添加自 2.0.1
     pub fn get_filtered(&self) -> Vec<UserId> {
-        self.binding.context.config.ica().filter_list.clone()
+        self.binding
+            .context
+            .config
+            .ica
+            .as_ref()
+            .map_or_else(Vec::new, |ica| ica.filter_list.clone())
     }
 }
 
@@ -178,6 +190,7 @@ impl IcaClientPy {
     ) -> PyResult<bool> {
         let args = json_args(args)?;
         self.binding.with_host(py, |host| {
+            self.check_session(None).map_err(PyRuntimeError::new_err)?;
             host.context
                 .runtime
                 .block_on(bridge::emit_event(&self.client, &event, args))
@@ -201,6 +214,7 @@ impl IcaClientPy {
         let value = self
             .binding
             .with_host(py, |host| {
+                self.check_session(None)?;
                 host.context.runtime.block_on(bridge::request_event(
                     &self.client,
                     &event,
@@ -223,14 +237,16 @@ impl IcaClientPy {
     ) -> PyResult<Vec<NewMessagePy>> {
         let options = options.map(py_to_json).transpose()?.unwrap_or_else(|| json!({}));
         let timeout = query_timeout(timeout)?;
-        self.query_messages(py, room_id, true, |host| {
-            host.context.runtime.block_on(bridge::fetch_messages(
-                &self.client,
+        let (_, messages) = self.run(
+            py,
+            self.services().message.fetch_messages(
+                Some(self.generation),
                 room_id,
                 options,
                 timeout,
-            ))
-        })
+            ),
+        )?;
+        Ok(self.wrap_messages(messages))
     }
 
     /// room_id=0 时跨房间搜索；结果自带 roomId，缓存按实际来源房间隔离。
@@ -247,9 +263,10 @@ impl IcaClientPy {
         timeout: f64,
     ) -> PyResult<Vec<NewMessagePy>> {
         let timeout = query_timeout(timeout)?;
-        self.query_messages(py, room_id, true, |host| {
-            host.context.runtime.block_on(bridge::search_messages(
-                &self.client,
+        let (_, messages) = self.run(
+            py,
+            self.services().message.search_messages(
+                Some(self.generation),
                 room_id,
                 &keyword,
                 offset,
@@ -257,8 +274,10 @@ impl IcaClientPy {
                 start_time,
                 end_time,
                 timeout,
-            ))
-        })
+                true,
+            ),
+        )?;
+        Ok(self.wrap_messages(messages))
     }
 
     #[pyo3(signature = (room_id, sender_id, offset = 0, snapshot_time = None, timeout = 15.0))]
@@ -272,16 +291,18 @@ impl IcaClientPy {
         timeout: f64,
     ) -> PyResult<Vec<NewMessagePy>> {
         let timeout = query_timeout(timeout)?;
-        self.query_messages(py, room_id, true, |host| {
-            host.context.runtime.block_on(bridge::fetch_messages_by_sender(
-                &self.client,
+        let (_, messages) = self.run(
+            py,
+            self.services().message.fetch_messages_by_sender(
+                Some(self.generation),
                 room_id,
                 sender_id,
                 offset,
                 snapshot_time,
                 timeout,
-            ))
-        })
+            ),
+        )?;
+        Ok(self.wrap_messages(messages))
     }
 
     #[pyo3(signature = (room_id, message_id, before = 20, after = 20, timeout = 15.0))]
@@ -295,16 +316,18 @@ impl IcaClientPy {
         timeout: f64,
     ) -> PyResult<Vec<NewMessagePy>> {
         let timeout = query_timeout(timeout)?;
-        self.query_messages(py, room_id, true, |host| {
-            host.context.runtime.block_on(bridge::fetch_messages_around(
-                &self.client,
+        let (_, messages) = self.run(
+            py,
+            self.services().message.fetch_messages_around(
+                Some(self.generation),
                 room_id,
                 &message_id,
                 before,
                 after,
                 timeout,
-            ))
-        })
+            ),
+        )?;
+        Ok(self.wrap_messages(messages))
     }
 
     #[pyo3(signature = (room_id, offset = 0, end_time = None, timeout = 15.0))]
@@ -317,15 +340,17 @@ impl IcaClientPy {
         timeout: f64,
     ) -> PyResult<Vec<NewMessagePy>> {
         let timeout = query_timeout(timeout)?;
-        self.query_messages(py, room_id, true, |host| {
-            host.context.runtime.block_on(bridge::fetch_image_messages(
-                &self.client,
+        let (_, messages) = self.run(
+            py,
+            self.services().message.fetch_image_messages(
+                Some(self.generation),
                 room_id,
                 offset,
                 end_time,
                 timeout,
-            ))
-        })
+            ),
+        )?;
+        Ok(self.wrap_messages(messages))
     }
 
     /// 查询有界会话缓存，不触网、不重新触发新消息 hook。
@@ -388,14 +413,16 @@ impl IcaClientPy {
         timeout: f64,
     ) -> PyResult<Vec<NewMessagePy>> {
         let timeout = query_timeout(timeout)?;
-        self.query_messages(py, 0, false, |host| {
-            host.context.runtime.block_on(bridge::get_forward_messages(
-                &self.client,
+        let (_, messages) = self.run(
+            py,
+            self.services().message.get_forward_messages(
+                Some(self.generation),
                 &res_id,
                 file_name.as_deref(),
                 timeout,
-            ))
-        })
+            ),
+        )?;
+        Ok(self.wrap_messages(messages))
     }
 
     /// 向目标房间发送 makeForward；nodes 使用本体 fakes 节点结构，不伪造发送 ACK。
@@ -722,21 +749,13 @@ impl IcaClientPy {
     /// 重新加载插件状态
     /// 返回是否成功
     pub fn sync_status_from_file(&self, py: Python<'_>) -> PyResult<()> {
-        self.binding
-            .with_host(py, |host| {
-                host.context.runtime.block_on(storage::sync_status_from_file(host))
-            })?
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        class::sync_status_from_file(&self.binding, py)
     }
 
     /// 同步状态到配置文件
     /// 这样关闭的时候就会保存状态
     pub fn sync_status_to_file(&self, py: Python<'_>) -> PyResult<()> {
-        self.binding
-            .with_host(py, |host| {
-                host.context.runtime.block_on(storage::sync_status_to_file(host))
-            })?
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        class::sync_status_to_file(&self.binding, py)
     }
 
     /// 设置某个插件的状态
@@ -746,37 +765,19 @@ impl IcaClientPy {
         plugin_name: String,
         status: bool,
     ) -> PyResult<()> {
-        self.binding
-            .with_host(py, |host| {
-                host.context.runtime.block_on(storage::set_plugin_status(
-                    host,
-                    &plugin_name,
-                    status,
-                ))
-            })?
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        class::set_plugin_status(&self.binding, py, &plugin_name, status)
     }
 
     /// 返回 `plugin_status` 对应的数据。
     pub fn get_plugin_status(&self, py: Python<'_>, plugin_name: String) -> Option<bool> {
-        self.binding
-            .with_host(py, |host| host.storage.blocking_lock().get_status(&plugin_name))
-            .ok()
-            .flatten()
+        class::get_plugin_status(&self.binding, py, &plugin_name)
     }
 
     /// 重新加载插件
     ///
     /// 返回是否成功
     pub fn reload_plugin(&self, py: Python<'_>, plugin_name: String) -> bool {
-        self.binding
-            .with_host(py, |host| {
-                host.context
-                    .runtime
-                    .block_on(storage::reload_plugin(host, &plugin_name))
-                    .is_ok()
-            })
-            .unwrap_or(false)
+        class::reload_plugin(&self.binding, py, &plugin_name)
     }
 
     /// 向 Python 插件日志记录调试信息。
@@ -818,30 +819,11 @@ impl IcaClientPy {
         }
         self.check_session(Some(-group))
     }
-    /// 在宿主的阻塞任务中查询，结果只入有界缓存，不重放自动回复 hook。
-    fn query_messages(
-        &self,
-        py: Python<'_>,
-        fallback_room: RoomId,
-        cache: bool,
-        query: impl FnOnce(&Arc<PluginHost>) -> Result<Vec<Value>, String> + Send,
-    ) -> PyResult<Vec<NewMessagePy>> {
-        let messages = self
-            .binding
-            .with_host(py, |host| {
-                self.check_session((fallback_room != 0).then_some(fallback_room))?;
-                host.context.builtin.message.finish_query(
-                    self.generation,
-                    fallback_room,
-                    query(host)?,
-                    cache,
-                )
-            })?
-            .map_err(PyRuntimeError::new_err)?;
-        Ok(messages
+    fn wrap_messages(&self, messages: Vec<NewMessage>) -> Vec<NewMessagePy> {
+        messages
             .iter()
             .map(|message| NewMessagePy::new(message, &self.binding.context))
-            .collect())
+            .collect()
     }
 
     /// 创建并初始化对应的数据结构。

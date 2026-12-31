@@ -5,7 +5,7 @@ use std::sync::Arc;
 use pyo3::{Py, PyAny, PyResult, Python, pyclass, pymethods};
 use serde_json::{Value, json};
 
-use crate::data_struct::ica::messages::{DeleteMessage, MessageTrait, NewMessage, ReplyMessage};
+use crate::data_struct::ica::messages::{DeleteMessage, MessageTrait, NewMessage};
 use crate::data_struct::ica::{MessageId, RoomId, RoomIdTrait};
 use crate::py::json::json_to_py;
 
@@ -153,23 +153,6 @@ impl NewMessagePy {
             context: context.clone(),
         }
     }
-}
-
-#[pyclass]
-#[pyo3(name = "ReplyMessage")]
-pub struct ReplyMessagePy {
-    pub msg: ReplyMessage,
-}
-
-#[pymethods]
-impl ReplyMessagePy {
-    /// 返回适合 Python 展示的字符串。
-    pub fn __str__(&self) -> String { format!("{:?}", self.msg) }
-}
-
-impl ReplyMessagePy {
-    /// 创建并初始化对应的数据结构。
-    pub fn new(msg: ReplyMessage) -> Self { Self { msg } }
 }
 
 #[derive(Clone)]

@@ -1,6 +1,6 @@
 //! 协议层和插件后端之间的中立宿主。
 mod events;
-mod external;
+mod native;
 pub mod plugin;
 pub(crate) mod runtime;
 
@@ -9,7 +9,7 @@ use crate::{
     ica::connection::Connection,
     py::{self, host::PluginHost as PyPluginHost},
 };
-use external::ExternalBackend;
+use native::NativeBackend;
 pub(crate) use plugin::{PluginAction, PluginChange};
 use plugin::{PluginBackend, PluginRegistry, PluginSummary};
 use rust_socketio::asynchronous::Client;
@@ -22,7 +22,7 @@ pub struct BotHost {
     pub context: Arc<BotContext>,
     pub registry: Arc<PluginRegistry>,
     py: Option<Arc<PyPluginHost>>,
-    ext: Option<ExternalBackend>,
+    native: Option<NativeBackend>,
     accepting: AtomicBool,
 }
 
@@ -38,10 +38,10 @@ impl BotHost {
     ) -> anyhow::Result<Arc<Self>> {
         let registry = Arc::new(PluginRegistry::default());
         context.builtin.register(&registry)?;
-        let ext = if units.is_empty() {
+        let native = if units.is_empty() {
             None
         } else {
-            Some(ExternalBackend::new(&context, &registry, units)?)
+            Some(NativeBackend::new(&context, &registry, units)?)
         };
         let py = context
             .config
@@ -51,7 +51,7 @@ impl BotHost {
             context,
             registry,
             py,
-            ext,
+            native,
             accepting: AtomicBool::new(true),
         }))
     }
@@ -60,8 +60,8 @@ impl BotHost {
         if let Some(py) = &self.py {
             py::init_py(py).await?;
         }
-        if let Some(ext) = &self.ext {
-            ext.start().await;
+        if let Some(native) = &self.native {
+            native.start().await;
         }
         Ok(())
     }
@@ -74,8 +74,8 @@ impl BotHost {
         if let Some(py) = &self.py {
             py.stop_accepting();
         }
-        if let Some(ext) = &self.ext {
-            ext.stop_accepting();
+        if let Some(native) = &self.native {
+            native.stop_accepting();
         }
     }
 
@@ -88,12 +88,12 @@ impl BotHost {
             }
             Ok(())
         };
-        let external = async {
-            if let Some(ext) = &self.ext {
-                ext.shutdown().await;
+        let native = async {
+            if let Some(native) = &self.native {
+                native.shutdown().await;
             }
         };
-        let (python_result, ()) = tokio::join!(python, external);
+        let (python_result, ()) = tokio::join!(python, native);
         python_result
     }
 
@@ -110,7 +110,7 @@ impl BotHost {
         [
             Some(&self.context.builtin as &dyn PluginBackend),
             self.py.as_ref().map(|py| py as &dyn PluginBackend),
-            self.ext.as_ref().map(|ext| ext as &dyn PluginBackend),
+            self.native.as_ref().map(|native| native as &dyn PluginBackend),
         ]
         .into_iter()
         .flatten()

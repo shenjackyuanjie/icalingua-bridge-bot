@@ -7,7 +7,7 @@ mod room;
 mod send;
 
 pub use client::{IcaClientPy, IcaStatusPy};
-pub use message::{DeleteMessagePy, NewMessagePy, ReplyMessagePy};
+pub use message::{DeleteMessagePy, NewMessagePy};
 pub use room::{IcaGroupMemberPy, IcaJoinRequestPy, IcaRoomPy};
 pub use send::SendMessagePy;
 

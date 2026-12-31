@@ -87,12 +87,8 @@ impl Display for TaskType {
     }
 }
 
-pub async fn call_plugins<F, A>(
-    host: &Arc<PluginHost>,
-    task_type: TaskType,
-    _func_name: &str,
-    build_args: F,
-) where
+pub async fn call_plugins<F, A>(host: &Arc<PluginHost>, task_type: TaskType, build_args: F)
+where
     F: Fn() -> A,
     A: for<'py> pyo3::call::PyCallArgs<'py> + Send + 'static,
 {
@@ -124,7 +120,7 @@ pub async fn ica_new_message_py(
     client: &Client,
     generation: u64,
 ) {
-    call_plugins(host, TaskType::IcaNewMessage, ica_func::NEW_MESSAGE, || {
+    call_plugins(host, TaskType::IcaNewMessage, || {
         (
             class::ica::NewMessagePy::new(message, &host.context),
             class::ica::IcaClientPy::new(client, host, generation),
@@ -139,7 +135,7 @@ pub async fn ica_system_message_py(
     client: &Client,
     generation: u64,
 ) {
-    call_plugins(host, TaskType::IcaSystemMessage, ica_func::SYSTEM_MESSAGE, || {
+    call_plugins(host, TaskType::IcaSystemMessage, || {
         (
             class::ica::NewMessagePy::new(message, &host.context),
             class::ica::IcaClientPy::new(client, host, generation),
@@ -154,7 +150,7 @@ pub async fn ica_delete_message_py(
     client: &Client,
     generation: u64,
 ) {
-    call_plugins(host, TaskType::IcaDeleteMessage, ica_func::DELETE_MESSAGE, || {
+    call_plugins(host, TaskType::IcaDeleteMessage, || {
         (msg_id.clone(), class::ica::IcaClientPy::new(client, host, generation))
     })
     .await;
@@ -166,7 +162,7 @@ pub async fn ica_join_request_py(
     client: &Client,
     generation: u64,
 ) {
-    call_plugins(host, TaskType::IcaJoinRequest, ica_func::JOIN_REQUEST, || {
+    call_plugins(host, TaskType::IcaJoinRequest, || {
         (
             class::ica::IcaJoinRequestPy::new(&event),
             class::ica::IcaClientPy::new(client, host, generation),
@@ -179,10 +175,7 @@ pub async fn ica_join_request_py(
 struct JsonHookValue(Value);
 
 pub async fn ica_message_candidate_py(host: &Arc<PluginHost>, snapshot: &Value) {
-    call_plugins(host, TaskType::IcaMessageCandidate, "on_ica_message_candidate", || {
-        (JsonHookValue(snapshot.clone()),)
-    })
-    .await;
+    call_plugins(host, TaskType::IcaMessageCandidate, || (JsonHookValue(snapshot.clone()),)).await;
 }
 
 impl<'py> IntoPyObject<'py> for JsonHookValue {
@@ -204,7 +197,7 @@ pub async fn ica_message_updated_py(
     message_id: &str,
     patch: &Value,
 ) {
-    call_plugins(host, TaskType::IcaMessageUpdated, "on_ica_message_updated", || {
+    call_plugins(host, TaskType::IcaMessageUpdated, || {
         (
             class::ica::IcaClientPy::new(client, host, generation),
             room_id,
@@ -223,7 +216,7 @@ pub async fn ica_bridge_event_py(
     event: &str,
     args: Vec<Value>,
 ) {
-    call_plugins(host, TaskType::IcaBridgeEvent, "on_ica_bridge_event", || {
+    call_plugins(host, TaskType::IcaBridgeEvent, || {
         (
             class::ica::IcaClientPy::new(client, host, generation),
             event.to_owned(),
@@ -238,7 +231,7 @@ pub async fn tailchat_new_message_py(
     message: &tailchat::messages::ReceiveMessage,
     client: &Client,
 ) {
-    call_plugins(host, TaskType::TailchatNewMessage, tailchat_func::NEW_MESSAGE, || {
+    call_plugins(host, TaskType::TailchatNewMessage, || {
         (
             class::tailchat::TailchatReceiveMessagePy::from_recive_message(message, &host.context),
             class::tailchat::TailchatClientPy::new(client, host),
