@@ -1,12 +1,12 @@
 //! 进程内插件接口与宿主服务。
 pub mod commands;
-pub mod protocol;
 mod runtime;
+pub mod types;
 pub use async_trait::async_trait;
-pub use protocol::*;
 pub use runtime::{
     Event, HostClient, HostServices, MAX_EVENTS, PluginHandler, PluginManifest, Services, Snapshots,
 };
+pub use types::*;
 
 #[derive(Debug)]
 pub enum SdkError {

@@ -6,7 +6,7 @@ pub const MAX_EVENTS: usize = 32;
 #[derive(Debug, Clone)]
 pub enum Event {
     NewMessage(NewMessage),
-    SharedSystem(NewMessage),
+    SystemMessage(NewMessage),
     MessageCandidate(MessageCandidate),
     ConnectionState(ConnectionState),
     RoomsUpdated { rooms: Vec<Room> },
@@ -18,7 +18,7 @@ pub enum Event {
 impl Subscribe {
     pub fn accepts(&self, event: &Event) -> bool {
         match event {
-            Event::SharedSystem(_) => self.system_messages,
+            Event::SystemMessage(_) => self.system_messages,
             Event::NewMessage(msg) => {
                 self.all_messages
                     || self

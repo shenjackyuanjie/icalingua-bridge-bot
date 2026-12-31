@@ -29,7 +29,7 @@ pub(super) struct Generation {
 
 impl Drop for Generation {
     fn drop(&mut self) {
-        // 也覆盖父任务被取消、失败的候选以及 SDK 提前断管。
+        // 也覆盖父任务被取消、失败的候选以及提前退出。
         self.scope.revoke();
         self.events.abort_all();
     }
@@ -67,7 +67,7 @@ impl Generation {
             return;
         }
         if self.events.len() >= MAX_EVENTS {
-            tracing::warn!(id = %self.manifest.id, "子插件事件积压，丢弃新事件");
+            tracing::warn!(id = %self.manifest.id, "插件事件积压，丢弃新事件");
             return;
         }
         let handler = self.handler.clone();
@@ -102,7 +102,7 @@ impl Generation {
         });
     }
 
-    pub async fn drain(mut self, mut shutdown: Shutdown) -> Result<(), &'static str> {
+    pub async fn drain(mut self, mut shutdown: Shutdown) -> Result<(), String> {
         // 先停止投递并排空已受理事件，再关闭监听器，避免在 shutdown 之后才进入旧回调。
         // 为插件自行派生的后台任务及端口释放预留一段独立时间。
         let grace = Duration::from_millis(shutdown.grace_ms);
@@ -130,21 +130,21 @@ impl Generation {
             }),
         )
         .await
-        .map_err(|_| "子插件退场超时")?
-        .map_err(|_| "子插件退场异常")?;
+        .map_err(|_| "插件退场超时".to_owned())?
+        .map_err(|_| "插件退场异常".to_owned())?;
         // 取消后已成功 join，且 on_shutdown 在总期限内确认完成，可以重新挂载。
         if !drained {
-            tracing::warn!(id=%self.manifest.id, "已在退场期限内取消并回收未完成的事件；不自动重放");
+            tracing::warn!(id = %self.manifest.id, "已在退场期限内取消并回收未完成的事件；不自动重放");
         }
         Ok(())
     }
 }
 
-pub(super) async fn isolated(future: impl Future<Output = ()>) -> Result<(), &'static str> {
+pub(super) async fn isolated(future: impl Future<Output = ()>) -> Result<(), String> {
     AssertUnwindSafe(future)
         .catch_unwind()
         .await
-        .map_err(|_| "子插件回调异常")
+        .map_err(|_| "插件回调异常".to_owned())
 }
 
 async fn deliver(handler: &dyn PluginHandler, scope: &HostClient, event: Event) {
@@ -152,6 +152,6 @@ async fn deliver(handler: &dyn PluginHandler, scope: &HostClient, event: Event) 
         .await
         .is_err()
     {
-        scope.error("子插件事件回调异常，已隔离");
+        scope.error("插件事件回调异常，已隔离");
     }
 }

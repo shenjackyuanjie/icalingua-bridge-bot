@@ -1,4 +1,4 @@
-//! 插件和宿主共用的业务类型。
+//! 插件和宿主共用的进程内业务类型。
 
 use std::{
     collections::BTreeMap,
@@ -9,23 +9,43 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SharedAction {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitAction {
     Enable,
     Disable,
     Reload,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SharedEntry {
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitState {
+    Stopped,
+    Starting,
+    Active,
+    Draining,
+    Failed,
+}
+
+impl UnitState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stopped => "停止",
+            Self::Starting => "启动中",
+            Self::Active => "活动",
+            Self::Draining => "排空中",
+            Self::Failed => "失败",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitSummary {
     pub id: String,
     pub name: String,
     pub enabled: bool,
-    pub state: String,
+    pub state: UnitState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {
     Debug,
     Info,
@@ -33,8 +53,7 @@ pub enum LogLevel {
     Error,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Default)]
 pub struct Subscribe {
     pub commands: Vec<String>,
     pub all_messages: bool,
@@ -47,41 +66,37 @@ pub struct Subscribe {
     pub message_updates: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HelloAck {
+/// 插件就绪时宿主交付的初始元数据与当前连接、房间快照。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostSnapshot {
     pub client_id: String,
     pub self_id: Option<i64>,
     pub admin_list: Vec<i64>,
     pub connection: ConnectionState,
     pub rooms: Vec<Room>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host_version: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version_str: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ica_version: String,
-    #[serde(default)]
     pub startup_time_ms: i64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ConnectionState {
     pub ready: bool,
     pub online: bool,
     pub account: Option<i64>,
-    #[serde(default)]
     pub generation: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct Room {
     pub room_id: i64,
     pub room_name: String,
-    #[serde(default)]
     pub utime: i64,
-    #[serde(default)]
     pub unread_count: u64,
-    #[serde(default)]
     pub priority: u8,
 }
 
@@ -185,38 +200,30 @@ fn current_unix_timestamp() -> i64 {
 }
 
 /// 好友申请、加群申请或群邀请事件，字段与宿主 `JoinRequestRoom` 对齐。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct JoinRequest {
-    #[serde(default)]
     pub comment: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<i64>,
-    #[serde(default)]
     pub group_name: String,
     pub user_id: i64,
-    #[serde(default)]
     pub nickname: String,
     pub request_type: String,
     pub post_type: String,
     pub sub_type: String,
     pub time: i64,
-    #[serde(default)]
     pub tips: String,
     pub flag: String,
-    #[serde(default)]
     pub source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_id: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub age: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sex: Option<String>,
 }
 
 /// 消息撤回事件。Bridge 仅推送 `deleteMessage` 时 `room_id` 可能缺省。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DeleteMessage {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_id: Option<i64>,
     pub msg_id: String,
 }
@@ -229,7 +236,8 @@ pub struct MessageUpdated {
     pub patch: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NewMessage {
     pub room_id: i64,
     pub msg_id: String,
@@ -241,12 +249,12 @@ pub struct NewMessage {
     pub is_from_self: bool,
     pub is_admin: bool,
     pub is_reply: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<ReplyMessage>,
     pub files: Vec<MessageFile>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ReplyMessage {
     pub msg_id: String,
     pub sender_id: Option<i64>,
@@ -256,61 +264,76 @@ pub struct ReplyMessage {
 }
 
 /// 保留 oicq Bridge 附件字段，引用中的附件可通过 fid 向宿主换取下载地址。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MessageFile {
     #[serde(rename = "type")]
     pub file_type: String,
-    #[serde(default)]
     pub url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub fid: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub order: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u64>,
-    #[serde(rename = "isFace", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "isFace")]
     pub is_face: Option<bool>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct SendMessage {
     pub room_id: i64,
     /// 被引用的消息 ID，限当前房间。
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<Image>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    Bytes(Vec<u8>),
+    Path(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Image {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub base64: Option<String>,
+    pub source: ImageSource,
     pub mime: String,
-    #[serde(default)]
     pub as_sticker: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+impl Image {
+    pub fn from_bytes(bytes: Vec<u8>, mime: impl Into<String>) -> Self {
+        Self {
+            source: ImageSource::Bytes(bytes),
+            mime: mime.into(),
+            as_sticker: false,
+        }
+    }
+
+    pub fn from_path(path: PathBuf, mime: impl Into<String>) -> Self {
+        Self {
+            source: ImageSource::Path(path),
+            mime: mime.into(),
+            as_sticker: false,
+        }
+    }
+
+    pub fn with_sticker(mut self, as_sticker: bool) -> Self {
+        self.as_sticker = as_sticker;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct Shutdown {
     pub reason: ShutdownReason,
     pub grace_ms: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownReason {
     Reload,
     Disable,

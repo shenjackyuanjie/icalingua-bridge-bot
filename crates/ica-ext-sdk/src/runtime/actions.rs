@@ -185,7 +185,7 @@ impl HostClient {
         .await
     }
     pub async fn query_host_status(&self) -> Result<HostStatus, SdkError> {
-        self.call(self.inner.host.query_host_status()).await
+        self.call_local(self.inner.host.query_host_status()).await
     }
     pub async fn get_group_members(&self, room_id: i64) -> Result<Vec<GroupMember>, SdkError> {
         self.call(self.inner.host.get_group_members(room_id)).await
@@ -265,7 +265,7 @@ impl HostClient {
         room_id: i64,
         limit: usize,
     ) -> Result<Vec<NewMessage>, SdkError> {
-        self.call(self.inner.host.get_loaded_messages(room_id, limit))
+        self.call_local(self.inner.host.get_loaded_messages(room_id, limit))
             .await
     }
     pub async fn handle_request(

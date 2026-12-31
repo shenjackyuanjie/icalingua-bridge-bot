@@ -1,6 +1,6 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
-use ica_ext_sdk::{HostClient, SharedAction, Shutdown, ShutdownReason};
+use ica_ext_sdk::{HostClient, Shutdown, ShutdownReason, UnitAction, UnitState};
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     time::{Instant, timeout},
@@ -43,7 +43,7 @@ impl Worker {
         let mut stop = self.core.stop.subscribe();
         let (tx, mut rx) = mpsc::channel(1);
         if self.unit().enabled {
-            let _ = self.execute(SharedAction::Enable, &tx).await;
+            let _ = self.execute(UnitAction::Enable, &tx).await;
         } else {
             self.core.lock().slots[self.index].idle = Some(tx.clone());
         }
@@ -63,11 +63,11 @@ impl Worker {
         if let Some(old) = self.detach()
             && let Err(error) = self.retire(old, shutdown.reason).await
         {
-            tracing::warn!(id = %self.unit().id, error, "子插件关停失败");
+            tracing::warn!(id = %self.unit().id, %error, "插件关停失败");
         }
     }
 
-    async fn execute(&mut self, action: SharedAction, tx: &mpsc::Sender<Request>) -> Outcome {
+    async fn execute(&mut self, action: UnitAction, tx: &mpsc::Sender<Request>) -> Outcome {
         // 一次操作共用排空和恢复预算，避免候选、旧版和回退代各自耗尽整个根宽限期。
         self.deadline = Some(
             Instant::now()
@@ -76,90 +76,94 @@ impl Worker {
         );
         let outcome = self.apply(action).await;
         self.deadline = None;
-        if let Err(error) = outcome {
-            tracing::warn!(id = %self.unit().id, ?action, error, "子插件管理操作失败");
+        if let Err(error) = &outcome {
+            tracing::warn!(id = %self.unit().id, ?action, %error, "插件管理操作失败");
         }
         let mut registry = self.core.lock();
         let slot = &mut registry.slots[self.index];
         slot.entry.state = if slot.active.is_some() {
-            "active"
+            UnitState::Active
         } else if slot.entry.enabled || self.quarantined {
-            "failed"
+            UnitState::Failed
         } else {
-            "stopped"
-        }
-        .into();
+            UnitState::Stopped
+        };
         slot.idle = Some(tx.clone());
         outcome
     }
 
-    async fn apply(&mut self, action: SharedAction) -> Outcome {
+    async fn apply(&mut self, action: UnitAction) -> Outcome {
         let enabled = {
             let mut registry = self.core.lock();
             if registry.closing {
-                return Err("共享宿主正在关闭");
+                return Err("插件运行时正在关闭".into());
             }
             let slot = &mut registry.slots[self.index];
             let enabled = slot.entry.enabled;
             match action {
-                SharedAction::Disable => slot.entry.enabled = false,
-                _ if self.quarantined => return Err("上次退场未完成，请重启共享宿主"),
-                SharedAction::Enable if slot.active.is_some() => return Ok(false),
-                SharedAction::Reload if !enabled => return Err("子插件未启用"),
+                UnitAction::Disable => slot.entry.enabled = false,
+                _ if self.quarantined => return Err("上次退场未完成，请重启 Bot".into()),
+                UnitAction::Enable if slot.active.is_some() => return Ok(false),
+                UnitAction::Reload if !enabled => return Err("插件未启用".into()),
                 _ => {
                     slot.entry.enabled = true;
                     if slot.active.is_none() {
-                        slot.entry.state = "starting".into();
+                        slot.entry.state = UnitState::Starting;
                     }
                 }
             }
             enabled
         };
-        if action == SharedAction::Disable {
+        if action == UnitAction::Disable {
             if let Some(old) = self.detach() {
                 self.retire(old, ShutdownReason::Disable).await?;
             }
             if self.quarantined {
-                return Err("子插件未能正常退场，请重启共享宿主");
+                return Err("插件未能正常退场，请重启 Bot".into());
             }
             return Ok(enabled);
         }
 
         // DLL、清单与工厂验证均在摘除旧路由之前完成。
         let candidate = self.load(None).await?;
-        let serial = self.unit().serial;
-        crate::switch::replace(
-            self,
-            serial,
-            |worker| {
-                Box::pin(async move {
-                    let Some(old) = worker.detach() else {
-                        return Ok(None);
-                    };
-                    let factory = old.factory.clone();
-                    worker.retire(old, ShutdownReason::Reload).await?;
-                    worker.core.lock().slots[worker.index].entry.state = "starting".into();
-                    Ok(Some(factory))
-                })
-            },
-            |worker| Box::pin(worker.activate(candidate)),
-            |worker, old| Box::pin(worker.retire(old, ShutdownReason::Reload)),
-            |worker, factory, error| Box::pin(worker.rollback(factory, error)),
-        )
-        .await?;
+        let fallback = if self.unit().serial {
+            self.suspend_active().await?
+        } else {
+            None
+        };
+        match self.activate(candidate).await {
+            Ok(Some(old)) => self.retire(old, ShutdownReason::Reload).await?,
+            Ok(None) => {}
+            Err(error) => {
+                return Err(match fallback {
+                    Some(previous) => self.rollback(previous, error).await,
+                    None => error,
+                });
+            }
+        }
         Ok(true)
     }
 
-    async fn rollback(&mut self, factory: Factory, error: &'static str) -> &'static str {
+    async fn suspend_active(&mut self) -> Result<Option<Factory>, String> {
+        let Some(old) = self.detach() else {
+            return Ok(None);
+        };
+        let factory = old.factory.clone();
+        self.retire(old, ShutdownReason::Reload).await?;
+        self.core.lock().slots[self.index].entry.state = UnitState::Starting;
+        Ok(Some(factory))
+    }
+
+    async fn rollback(&mut self, factory: Factory, error: String) -> String {
         if self.quarantined || self.core.lock().closing {
             return error;
         }
         let Ok(old) = self.load(Some(factory)).await else {
-            return "重载失败，旧版重新构造失败";
+            return format!("{error}（且旧版重新构造失败）");
         };
         match self.activate(old).await {
-            Ok(_) => "重载失败，已回退到旧版",
-            Err(_) => "重载失败，旧版重新启动失败",
+            Ok(_) => format!("{error}（已回退到旧版）"),
+            Err(_) => format!("{error}（且旧版重新启动失败）"),
         }
     }
 
@@ -167,15 +171,11 @@ impl Worker {
         let mut registry = self.core.lock();
         let slot = &mut registry.slots[self.index];
         let old = slot.active.take()?;
-        slot.entry.state = "draining".into();
+        slot.entry.state = UnitState::Draining;
         Some(old)
     }
 
-    async fn retire(
-        &mut self,
-        old: Generation,
-        reason: ShutdownReason,
-    ) -> Result<(), &'static str> {
+    async fn retire(&mut self, old: Generation, reason: ShutdownReason) -> Result<(), String> {
         let mut shutdown = Shutdown {
             reason,
             grace_ms: self.unit().drain_timeout_ms,
@@ -198,8 +198,8 @@ impl Worker {
 
     async fn starting<T>(
         &self,
-        future: impl Future<Output = Result<T, &'static str>>,
-    ) -> Result<T, &'static str> {
+        future: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
         let mut stop = self.core.stop.subscribe();
         let budget = self
             .deadline
@@ -208,16 +208,16 @@ impl Worker {
             .saturating_sub(Duration::from_secs(2))
             .min(START_TIMEOUT);
         if budget.is_zero() {
-            return Err("子插件启动超时");
+            return Err("插件启动超时".into());
         }
         tokio::select! {
             biased;
-            _ = stop.wait_for(Option::is_some) => Err("共享宿主正在关闭"),
-            result = timeout(budget, future) => result.map_err(|_| "子插件启动超时")?,
+            _ = stop.wait_for(Option::is_some) => Err("插件运行时正在关闭".into()),
+            result = timeout(budget, future) => result.map_err(|_| "插件启动超时".to_owned())?,
         }
     }
 
-    async fn load(&self, fallback: Option<Factory>) -> Result<Loaded, &'static str> {
+    async fn load(&self, fallback: Option<Factory>) -> Result<Loaded, String> {
         let core = self.core.clone();
         let index = self.index;
         self.starting(async {
@@ -226,7 +226,7 @@ impl Worker {
                 .loading
                 .clone()
                 .try_acquire_owned()
-                .map_err(|_| "上次子插件构造仍未结束")?;
+                .map_err(|_| "上次插件构造仍未结束".to_owned())?;
             let loaded = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let factory = match fallback {
@@ -237,10 +237,13 @@ impl Worker {
                 anyhow::Ok((manifest, handler, factory))
             })
             .await
-            .map_err(|_| "子插件构造异常")?
-            .map_err(|_| "子插件加载失败")?;
+            .map_err(|_| "插件构造任务异常".to_owned())?
+            .map_err(|error| {
+                tracing::warn!(id = %self.unit().id, error = %error, "插件加载失败");
+                format!("插件加载失败：{error}")
+            })?;
             if loaded.0.id != self.unit().id {
-                return Err("子插件清单 ID 不匹配");
+                return Err("插件清单 ID 不匹配".into());
             }
             Ok(loaded)
         })
@@ -271,7 +274,7 @@ impl Worker {
                 }
                 // 仅投递：发起升级的事件本身也在这代的排空集合内。
                 slot.submit(Request {
-                    action: SharedAction::Reload,
+                    action: UnitAction::Reload,
                     reply: None,
                 })
                 .is_ok()
@@ -295,7 +298,7 @@ impl Worker {
         Generation::new(loaded, scope, token)
     }
 
-    async fn activate(&mut self, loaded: Loaded) -> Result<Option<Generation>, &'static str> {
+    async fn activate(&mut self, loaded: Loaded) -> Result<Option<Generation>, String> {
         let mut candidate = Some(self.generation(loaded));
         let result = self.starting(self.initialize(&mut candidate)).await;
         if let Some(failed) = candidate {
@@ -308,24 +311,31 @@ impl Worker {
     async fn initialize(
         &self,
         candidate: &mut Option<Generation>,
-    ) -> Result<Option<Generation>, &'static str> {
-        let (ack, mut connection, mut rooms) = {
+    ) -> Result<Option<Generation>, String> {
+        let (snapshot, mut connection, mut rooms) = {
             let registry = self.core.lock();
             (
-                registry.ack.clone().unwrap(),
+                registry.snapshot.clone().unwrap(),
                 registry.connection_revision,
                 registry.rooms_revision,
             )
         };
         let next = candidate.as_mut().unwrap();
         let mut services = ica_ext_sdk::Services::default();
-        let mut result = Ok(());
+        let mut result: Result<(), String> = Ok(());
         isolated(async {
-            next.handler.on_ready(next.host(), ack).await;
-            result = if next.handler.startup_error().is_some() {
-                Err("子插件报告启动失败")
+            next.handler.on_ready(next.host(), snapshot).await;
+            result = if let Some(reason) = next.handler.startup_error() {
+                let reason = reason.trim();
+                Err(if reason.is_empty() {
+                    "插件报告启动失败".to_owned()
+                } else {
+                    reason.to_owned()
+                })
             } else {
-                next.handler.register_services(&mut services)
+                next.handler
+                    .register_services(&mut services)
+                    .map_err(str::to_owned)
             };
         })
         .await?;
@@ -338,19 +348,19 @@ impl Worker {
             let (state, updated) = {
                 let mut registry = self.core.lock();
                 if registry.closing {
-                    return Err("共享宿主正在关闭");
+                    return Err("插件运行时正在关闭".into());
                 }
-                let ack = registry.ack.as_ref().unwrap();
+                let snapshot = registry.snapshot.as_ref().unwrap();
                 let subscribe = &next.manifest.subscribe;
                 let state = (subscribe.connection_events
                     && connection != registry.connection_revision)
-                    .then(|| ack.connection.clone());
+                    .then(|| snapshot.connection.clone());
                 let updated = (subscribe.rooms_events && rooms != registry.rooms_revision)
-                    .then(|| ack.rooms.clone());
+                    .then(|| snapshot.rooms.clone());
                 if state.is_none() && updated.is_none() {
                     let slot = &mut registry.slots[self.index];
                     slot.entry.name.clone_from(&next.manifest.name);
-                    slot.entry.state = "active".into();
+                    slot.entry.state = UnitState::Active;
                     return Ok(slot.active.replace(candidate.take().unwrap()));
                 }
                 connection = registry.connection_revision;

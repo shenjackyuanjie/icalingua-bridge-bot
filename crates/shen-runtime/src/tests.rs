@@ -2,7 +2,8 @@
 use std::{collections::VecDeque, future::pending};
 
 use ica_ext_sdk::{
-    ConnectionState, HostServices, NewMessage, Room, SdkError, ShutdownReason, Subscribe,
+    ConnectionState, HostServices, HostSnapshot, NewMessage, Room, SdkError, ShutdownReason,
+    Subscribe, UnitAction, UnitState,
 };
 
 use super::*;
@@ -20,7 +21,7 @@ enum Build {
 #[derive(Default)]
 struct Trace {
     lifecycle: Vec<(Build, &'static str)>,
-    ready: Vec<(HostClient, HelloAck)>,
+    ready: Vec<(HostClient, HostSnapshot)>,
     messages: Vec<String>,
     snapshots: Vec<Option<u64>>,
     accepted: bool,
@@ -30,11 +31,11 @@ struct Probe(Build, Arc<Mutex<Trace>>);
 
 #[ica_ext_sdk::async_trait]
 impl PluginHandler for Probe {
-    async fn on_ready(&self, host: HostClient, ack: HelloAck) {
+    async fn on_ready(&self, host: HostClient, snapshot: HostSnapshot) {
         {
             let mut trace = self.1.lock().unwrap();
             trace.lifecycle.push((self.0, "ready"));
-            trace.ready.push((host, ack));
+            trace.ready.push((host, snapshot));
         }
         if self.0 == Build::Panic {
             panic!("模拟候选初始化异常");
@@ -129,15 +130,15 @@ impl Fixture {
         struct TestHost;
         impl HostServices for TestHost {}
         let host = HostClient::new(Arc::new(TestHost));
-        let ack = serde_json::from_value(serde_json::json!({
-            "client_id":"test", "admin_list":[], "rooms":[], "connection":ConnectionState::default()
-        }))
-        .unwrap();
-        manager.start(host.clone(), ack).await;
-        assert_eq!(manager.summaries()[0].state, "active");
+        let snapshot = HostSnapshot {
+            client_id: "test".into(),
+            ..Default::default()
+        };
+        manager.start(host.clone(), snapshot).await;
+        assert_eq!(manager.summaries()[0].state, UnitState::Active);
         Self { manager, trace }
     }
-    async fn command(&self, action: SharedAction) -> Outcome {
+    async fn command(&self, action: UnitAction) -> Outcome {
         self.manager.command("probe", action).await
     }
     async fn stop(&self) {
@@ -156,14 +157,8 @@ fn message(content: &str) -> NewMessage {
         room_id: -1,
         msg_id: "test".into(),
         sender_id: 2,
-        sender_name: String::new(),
-        role: String::new(),
-        time_ms: 0,
-        is_from_self: false,
         is_admin: true,
-        is_reply: false,
-        reply_to: None,
-        files: vec![],
+        ..Default::default()
     }
 }
 
@@ -171,9 +166,12 @@ fn message(content: &str) -> NewMessage {
 async fn serial_failure_reconstructs_the_previous_build_with_a_fresh_scope() {
     use Build::{Failed, Old};
     let f = Fixture::start("serial", [Old, Failed]).await;
-    let report = f.command(SharedAction::Reload).await;
-    assert!(!report.is_ok());
-    assert_eq!(f.manager.summaries()[0].state, "active");
+    let err = f.command(UnitAction::Reload).await.unwrap_err();
+    assert!(
+        err.contains("模拟监听器启动失败"),
+        "应透传启动失败原因，实际：{err}"
+    );
+    assert_eq!(f.manager.summaries()[0].state, UnitState::Active);
     let handles: Vec<_> = {
         let trace = f.trace.lock().unwrap();
         assert_eq!(
@@ -220,15 +218,13 @@ async fn overlap_panic_preserves_routing_and_candidate_sees_current_snapshot() {
         rooms: vec![Room {
             room_id: -1,
             room_name: "test".into(),
-            utime: 0,
-            unread_count: 0,
-            priority: 0,
+            ..Default::default()
         }],
     });
-    let report = f.command(SharedAction::Reload).await;
-    assert!(!report.is_ok());
+    let report = f.command(UnitAction::Reload).await;
+    assert!(report.is_err());
     assert_eq!(f.manager.summaries()[0].name, "Old");
-    f.manager.dispatch(Event::SharedSystem(message("/system")));
+    f.manager.dispatch(Event::SystemMessage(message("/system")));
     f.manager.dispatch(Event::NewMessage(message("other")));
     f.manager.dispatch(Event::NewMessage(message("/business")));
     f.stop().await;
@@ -244,9 +240,9 @@ async fn overlap_panic_preserves_routing_and_candidate_sees_current_snapshot() {
             (Old, "stop")
         ]
     );
-    let ack = &trace.ready[1].1;
-    assert_eq!(ack.self_id, Some(42));
-    assert_eq!(ack.rooms[0].room_id, -1);
+    let snapshot = &trace.ready[1].1;
+    assert_eq!(snapshot.self_id, Some(42));
+    assert_eq!(snapshot.rooms[0].room_id, -1);
 }
 
 #[tokio::test]
@@ -275,7 +271,7 @@ async fn cancelled_event_does_not_quarantine_a_clean_shutdown() {
     })
     .await
     .unwrap();
-    let result = f.command(SharedAction::Reload).await;
+    let result = f.command(UnitAction::Reload).await;
     assert!(result.is_ok());
     assert_eq!(f.manager.summaries()[0].name, "New");
     f.stop().await;
@@ -284,10 +280,10 @@ async fn cancelled_event_does_not_quarantine_a_clean_shutdown() {
 #[tokio::test]
 async fn timed_out_serial_listener_cannot_be_started_again() {
     let f = Fixture::start("serial", [Build::Stuck, Build::New]).await;
-    let report = f.command(SharedAction::Reload).await;
-    assert_eq!(f.manager.summaries()[0].state, "failed");
-    assert!(!report.is_ok());
-    assert!(!f.command(SharedAction::Enable).await.is_ok());
+    let report = f.command(UnitAction::Reload).await;
+    assert_eq!(f.manager.summaries()[0].state, UnitState::Failed);
+    assert!(report.is_err());
+    assert!(f.command(UnitAction::Enable).await.is_err());
     let stale = f.trace.lock().unwrap().ready[0].0.clone();
     assert!(matches!(
         stale.request_reload(None).await,
@@ -313,7 +309,7 @@ async fn host_deadline_revokes_scope_even_when_worker_is_already_draining() {
             .await;
         assert!(!stale.scoped_reload_allowed());
     };
-    let disable = f.manager.command("probe", SharedAction::Disable);
+    let disable = f.manager.command("probe", UnitAction::Disable);
     let (outcome, ()) = timeout(Duration::from_secs(2), async {
         tokio::join!(disable, stop)
     })
@@ -330,19 +326,19 @@ async fn services_replace_with_route_and_failed_candidate_cannot_shadow_current_
     let borrowed = old.service::<Build>("probe").unwrap();
     assert_eq!(*borrowed, Old);
     assert!(old.service::<Build>("other").is_none());
-    assert!(!f.command(SharedAction::Reload).await.is_ok());
+    assert!(f.command(UnitAction::Reload).await.is_err());
     assert!(Arc::ptr_eq(
         &borrowed,
         &old.service::<Build>("probe").unwrap()
     ));
-    assert!(f.command(SharedAction::Reload).await.is_ok());
+    assert!(f.command(UnitAction::Reload).await.is_ok());
     let new = f.trace.lock().unwrap().ready.last().unwrap().0.clone();
     assert_eq!(*new.service::<Build>("probe").unwrap(), New);
     assert!(old.service::<Build>("probe").is_none());
     assert_eq!(*borrowed, Old);
     new.revoke();
     assert!(f.manager.core.service_snapshot().is_empty());
-    assert!(f.command(SharedAction::Disable).await.is_ok());
+    assert!(f.command(UnitAction::Disable).await.is_ok());
     assert!(new.service::<Build>("probe").is_none());
     f.stop().await;
 }

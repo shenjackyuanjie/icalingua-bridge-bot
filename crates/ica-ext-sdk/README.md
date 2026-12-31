@@ -4,9 +4,9 @@
 
 ## 生命周期和调用
 
-- `on_ready` 接收当前 `HelloAck` 快照，启动失败由 `startup_error` 报告。事件按 `Subscribe` 初筛；房间和连接快照可合并。`on_shutdown` 中排空业务队列并释放资源。`HostClient::spawn` 仅用于可取消任务。
-- Bot 实现 [HostServices](src/runtime/actions.rs)。`HostClient` 在当前任务里调用宿主，最多并行 16 个动作，等待名额 30 秒，执行上限 180 秒。撤销会取消挂起的 Future，不会撤回已提交的外部请求。不要自动重发结果不明的动作。
-- `query_host_status` 和 `get_loaded_messages` 使用 `builtin.status` 和 `builtin.cache`。读取缓存不会重放事件；引用回复的 `reply_to` 必须来自同一房间。消息和动作类型见 [数据结构](src/protocol.rs)。
+- `on_ready` 接收当前 `HostSnapshot` 快照，启动失败由 `startup_error` 报告并透传简短原因。事件按 `Subscribe` 初筛，系统消息通过 `on_system_message` 独立投递；房间和连接快照可合并。`on_shutdown` 中排空业务队列并释放资源。`HostClient::spawn` 仅用于可取消任务。
+- Bot 实现 [HostServices](src/runtime/actions.rs)。`HostClient` 在当前任务里调用宿主，单插件最多并行 16 个网络动作（宿主总配额 64），等待名额 30 秒，执行上限 180 秒；本地只读查询（`query_host_status` / `get_loaded_messages`）不占网络动作配额。撤销会取消挂起的 Future，不会撤回已提交的外部请求。不要自动重发结果不明的动作。
+- `query_host_status` 和 `get_loaded_messages` 使用 `builtin.status` 和 `builtin.cache`。读取缓存不会重放事件；引用回复的 `reply_to` 必须来自同一房间。图片通过 `Image::from_bytes` 或 `Image::from_path` 进程内直传。消息和动作类型见 [数据结构](src/types.rs)。
 - `HostClient::new(Arc<dyn HostServices>)` 可接入测试替身；未实现的业务动作默认拒绝。业务插件使用宿主传入的客户端，不自行创建。
 
 ## 命令注册与进程内服务
@@ -51,12 +51,12 @@ fn sample(host: &HostClient) -> Option<u64> {
 
 ## 可选：管理员构建并热重载
 
-SDK 不再调用 Cargo、Git 或选择部署目录。插件市场的 `ext-common` 提供命令鉴权与回复，`shenctl` 库负责互斥、预检和构建。共享部署调用受信目录的 `shenctl[.exe] build <固定单元> --output-dir <目录>`，不查询 PATH。缺少工具或未开启共享子单元自重载时拒绝更新。
+SDK 不再调用 Cargo、Git 或选择部署目录。插件市场的 `ext-common` 提供命令鉴权、锁管理、工作区定位与回复，构建发布调用受信目录的 `shenctl[.exe] build <固定单元> --output-dir <目录>`，不查询 PATH。缺少工具或未开启原生插件自重载时拒绝更新。
 
-在可信 `native-plugins` 工作区启动，并在相应清单项显式设置 `allow_self_reload = true`。
+在可信 `native-plugins` 工作区（或其发布目录/仓库根目录）启动，并在相应清单项显式设置 `allow_self_reload = true`。
 
 ```rust,ignore
-const UPGRADE: ext_common::Upgrade = ext_common::upgrade!("/demo");
+const UPGRADE: ext_common::Upgrade = ext_common::upgrade!("/demo", "demo");
 if UPGRADE.handle(&host, &msg).await {
     return;
 }

@@ -7,16 +7,14 @@ use std::{
 };
 
 use ica_ext_sdk::{
-    Event, HelloAck, HostClient, PluginHandler, PluginManifest, Services, SharedAction,
-    SharedEntry, Shutdown,
+    Event, HostClient, HostSnapshot, PluginHandler, PluginManifest, Services, Shutdown, UnitAction,
+    UnitState, UnitSummary,
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::timeout,
 };
-
-pub mod switch;
 
 /// 预检得到可重复构造同版实例的工厂。回退不能再次读取已经变化的发布目录。
 pub type Factory =
@@ -47,10 +45,10 @@ pub struct Manager {
 
 // 工厂只在加载成功后随代保存。串行切换失败时从旧映射重新构造，绝不重启已关闭的实例。
 type Loaded = (PluginManifest, Arc<dyn PluginHandler>, Factory);
-type Outcome = Result<bool, &'static str>;
+pub type Outcome = Result<bool, String>;
 
 struct Request {
-    action: SharedAction,
+    action: UnitAction,
     reply: Option<oneshot::Sender<Outcome>>,
 }
 
@@ -60,9 +58,10 @@ struct Core {
     stop: watch::Sender<Option<Shutdown>>,
     builtin: Vec<(String, Arc<Services>)>,
 }
+
 #[derive(Default)]
 struct Registry {
-    ack: Option<HelloAck>,
+    snapshot: Option<HostSnapshot>,
     connection_revision: u64,
     rooms_revision: u64,
     slots: Vec<Slot>,
@@ -72,7 +71,7 @@ struct Registry {
 }
 
 struct Slot {
-    entry: SharedEntry,
+    entry: UnitSummary,
     active: Option<Generation>,
     // 每次受理都取走入口，操作完成后才归还。自重载与外部命令不能交叉热切。
     idle: Option<mpsc::Sender<Request>>,
@@ -82,15 +81,20 @@ impl Manager {
     pub fn new(units: Vec<Unit>) -> Self {
         Self::with_services(units, Vec::new())
     }
+
     pub fn with_services(units: Vec<Unit>, builtin: Vec<(String, Arc<Services>)>) -> Self {
         let slots = units
             .iter()
             .map(|unit| Slot {
-                entry: SharedEntry {
+                entry: UnitSummary {
                     id: unit.id.clone(),
                     name: unit.id.clone(),
                     enabled: unit.enabled,
-                    state: if unit.enabled { "starting" } else { "stopped" }.into(),
+                    state: if unit.enabled {
+                        UnitState::Starting
+                    } else {
+                        UnitState::Stopped
+                    },
                 },
                 active: None,
                 idle: None,
@@ -115,31 +119,32 @@ impl Manager {
         if registry.closing {
             return;
         }
-        let Some(ack) = registry.ack.as_mut() else {
+        let Some(snapshot) = registry.snapshot.as_mut() else {
             return;
         };
         match &event {
             Event::ConnectionState(connection) => {
-                if connection.generation < ack.connection.generation {
+                if connection.generation < snapshot.connection.generation {
                     return;
                 }
                 // self_id 是宿主确认的主账号，不跟随未通过身份校验的连接切换。
                 if connection.ready {
-                    ack.self_id = ack.self_id.or(connection.account);
+                    snapshot.self_id = snapshot.self_id.or(connection.account);
                 }
-                let clear_rooms = !ack.rooms.is_empty()
-                    && (!connection.ready || connection.generation != ack.connection.generation);
+                let clear_rooms = !snapshot.rooms.is_empty()
+                    && (!connection.ready
+                        || connection.generation != snapshot.connection.generation);
                 if clear_rooms {
-                    ack.rooms.clear();
+                    snapshot.rooms.clear();
                 }
-                ack.connection = connection.clone();
+                snapshot.connection = connection.clone();
                 registry.connection_revision += 1;
                 if clear_rooms {
                     registry.rooms_revision += 1;
                 }
             }
             Event::RoomsUpdated { rooms } => {
-                ack.rooms.clone_from(rooms);
+                snapshot.rooms.clone_from(rooms);
                 registry.rooms_revision += 1;
             }
             _ => {}
@@ -151,24 +156,26 @@ impl Manager {
         }
     }
 
-    pub async fn command(&self, id: &str, action: SharedAction) -> Outcome {
+    pub async fn command(&self, id: &str, action: UnitAction) -> Outcome {
         let (tx, rx) = oneshot::channel();
         {
             let mut registry = self.core.lock();
             if registry.closing {
-                return Err("共享宿主正在关闭");
+                return Err("插件运行时正在关闭".into());
             }
             let slot = registry
                 .slots
                 .iter_mut()
                 .find(|s| s.entry.id == id)
-                .ok_or("未知子插件")?;
+                .ok_or_else(|| "未知插件单元".to_owned())?;
             slot.submit(Request {
                 action,
                 reply: Some(tx),
-            })?;
+            })
+            .map_err(str::to_owned)?;
         }
-        rx.await.unwrap_or(Err("子插件管理任务已结束"))
+        rx.await
+            .unwrap_or_else(|_| Err("插件管理任务已结束".into()))
     }
 }
 
@@ -176,9 +183,9 @@ impl Slot {
     fn submit(&mut self, request: Request) -> Result<(), &'static str> {
         self.idle
             .take()
-            .ok_or("子插件正忙")?
+            .ok_or("插件正忙")?
             .try_send(request)
-            .map_err(|_| "子插件管理任务不可用")
+            .map_err(|_| "插件管理任务不可用")
     }
 }
 
@@ -206,8 +213,9 @@ impl Core {
             .collect()
     }
 }
+
 impl Manager {
-    pub fn summaries(&self) -> Vec<SharedEntry> {
+    pub fn summaries(&self) -> Vec<UnitSummary> {
         self.core
             .lock()
             .slots
@@ -215,17 +223,18 @@ impl Manager {
             .map(|s| s.entry.clone())
             .collect()
     }
-    pub async fn start(&self, host: HostClient, mut ack: HelloAck) {
-        if ack.connection.ready {
-            ack.self_id = ack.self_id.or(ack.connection.account);
+
+    pub async fn start(&self, host: HostClient, mut snapshot: HostSnapshot) {
+        if snapshot.connection.ready {
+            snapshot.self_id = snapshot.self_id.or(snapshot.connection.account);
         }
         let mut started = Vec::new();
         {
             let mut registry = self.core.lock();
-            if registry.closing || registry.ack.is_some() {
+            if registry.closing || registry.snapshot.is_some() {
                 return;
             }
-            registry.ack = Some(ack);
+            registry.snapshot = Some(snapshot);
             let mut workers = self.workers.lock().unwrap();
             for index in 0..self.core.units.len() {
                 let (tx, rx) = oneshot::channel();
@@ -236,13 +245,15 @@ impl Manager {
         }
         for ready in started {
             if ready.await.is_err() {
-                tracing::warn!("子插件启动任务提前结束");
+                tracing::warn!("插件启动任务提前结束");
             }
         }
     }
+
     pub fn stop_accepting(&self) {
         self.core.lock().closing = true;
     }
+
     pub async fn stop(&self, shutdown: Shutdown) {
         self.stop_accepting();
         self.core.stop.send_replace(Some(shutdown));
@@ -251,14 +262,14 @@ impl Manager {
         if timeout(budget, async {
             while let Some(result) = workers.join_next().await {
                 if result.is_err() {
-                    tracing::warn!("子插件管理任务异常退出");
+                    tracing::warn!("插件管理任务异常退出");
                 }
             }
         })
         .await
         .is_err()
         {
-            tracing::warn!("共享宿主排空超时，撤销剩余子插件");
+            tracing::warn!("插件运行时排空超时，撤销剩余插件");
             workers.abort_all();
         }
         let (scopes, slots) = {

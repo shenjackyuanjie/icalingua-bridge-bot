@@ -1,6 +1,6 @@
 //! 插件接口与每代独立的客户端。
 use crate::{
-    ConnectionState, DeleteMessage, HelloAck, JoinRequest, LogLevel, MessageCandidate,
+    ConnectionState, DeleteMessage, HostSnapshot, JoinRequest, LogLevel, MessageCandidate,
     MessageUpdated, NewMessage, Room, SdkError, Shutdown, Subscribe,
 };
 pub use actions::HostServices;
@@ -13,6 +13,9 @@ mod services;
 mod tasks;
 pub use event::{Event, MAX_EVENTS, Snapshots};
 pub use services::Services;
+
+const GLOBAL_ACTION_PERMITS: usize = 64;
+const UNIT_ACTION_PERMITS: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct PluginManifest {
@@ -27,14 +30,14 @@ pub struct PluginManifest {
 /// 若插件自行派生后台任务，应在 on_shutdown 中等待它们，才能继续收到动作回执。
 #[async_trait::async_trait]
 pub trait PluginHandler: Send + Sync + 'static {
-    async fn on_ready(&self, _host: HostClient, _ack: HelloAck) {}
+    async fn on_ready(&self, _host: HostClient, _snapshot: HostSnapshot) {}
 
-    /// 共享宿主在 on_ready 成功后调用，注册失败则不发布候选。
+    /// 运行时在 on_ready 成功后调用，注册失败则不发布候选。
     fn register_services(&self, _services: &mut Services) -> Result<(), &'static str> {
         Ok(())
     }
 
-    /// 共享单元在 on_ready 返回后查询启动失败原因。仅返回可公开的简短描述。
+    /// 运行时在 on_ready 返回后查询启动失败原因。仅返回可公开的简短描述。
     fn startup_error(&self) -> Option<String> {
         None
     }
@@ -42,7 +45,8 @@ pub trait PluginHandler: Send + Sync + 'static {
     /// 业务事件的统一入口。可整体接管，也可按类型实现回调。
     async fn on_event(&self, host: HostClient, event: Event) {
         match event {
-            Event::NewMessage(msg) | Event::SharedSystem(msg) => self.on_message(host, msg).await,
+            Event::NewMessage(msg) => self.on_message(host, msg).await,
+            Event::SystemMessage(msg) => self.on_system_message(host, msg).await,
             Event::MessageCandidate(msg) => self.on_message_candidate(host, msg).await,
             Event::ConnectionState(state) => self.on_connection_state(host, state).await,
             Event::RoomsUpdated { rooms } => self.on_rooms_updated(host, rooms).await,
@@ -53,6 +57,7 @@ pub trait PluginHandler: Send + Sync + 'static {
     }
 
     async fn on_message(&self, _host: HostClient, _message: NewMessage) {}
+    async fn on_system_message(&self, _host: HostClient, _message: NewMessage) {}
     async fn on_message_candidate(&self, _host: HostClient, _candidate: MessageCandidate) {}
     async fn on_connection_state(&self, _host: HostClient, _state: ConnectionState) {}
     async fn on_rooms_updated(&self, _host: HostClient, _rooms: Vec<Room>) {}
@@ -74,6 +79,8 @@ struct Scope {
     id: String,
     lookup: Option<services::Lookup>,
     reload: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    // 单插件独立并发配额，避免某个慢插件占满配额导致其他插件饿死。
+    permits: Semaphore,
     // 每次挂载使用独立通道，同 ID 的新旧实例互不影响。
     revoked: watch::Sender<bool>,
 }
@@ -85,21 +92,24 @@ impl Scope {
         let _ = revoked.wait_for(|closed| *closed).await;
     }
 }
+
 struct ClientInner {
     host: Arc<dyn HostServices>,
     permits: Semaphore,
 }
+
 impl HostClient {
     pub fn new(host: Arc<dyn HostServices>) -> Self {
         Self {
             inner: Arc::new(ClientInner {
                 host,
-                permits: Semaphore::new(16),
+                permits: Semaphore::new(GLOBAL_ACTION_PERMITS),
             }),
             tasks: Default::default(),
             scope: None,
         }
     }
+
     /// 从根客户端为一次挂载创建独立作用域。子客户端再次调用时保留原身份和撤销域。
     /// reload 只负责投递给当前实例的管理器，返回是否受理。
     pub fn scoped(&self, id: String, reload: Option<Arc<dyn Fn() -> bool + Send + Sync>>) -> Self {
@@ -122,6 +132,7 @@ impl HostClient {
                 id,
                 lookup,
                 reload,
+                permits: Semaphore::new(UNIT_ACTION_PERMITS),
                 revoked: watch::Sender::new(false),
             })),
         }
@@ -153,6 +164,7 @@ impl HostClient {
         scope.revoked.send_replace(true);
         drop(self.tasks.take());
     }
+
     fn check_open(&self) -> Result<(), SdkError> {
         if self.is_revoked() {
             Err(SdkError::Closed)
@@ -160,12 +172,23 @@ impl HostClient {
             Ok(())
         }
     }
+
     async fn call<T>(
         &self,
         action: impl Future<Output = Result<T, String>>,
     ) -> Result<T, SdkError> {
         let execute = async {
-            let _permit =
+            let _unit_permit = if let Some(scope) = &self.scope {
+                Some(
+                    tokio::time::timeout(Duration::from_secs(30), scope.permits.acquire())
+                        .await
+                        .map_err(|_| SdkError::Closed)?
+                        .map_err(|_| SdkError::Closed)?,
+                )
+            } else {
+                None
+            };
+            let _global_permit =
                 tokio::time::timeout(Duration::from_secs(30), self.inner.permits.acquire())
                     .await
                     .map_err(|_| SdkError::Closed)?
@@ -177,24 +200,56 @@ impl HostClient {
                 .map_err(SdkError::Rejected)
         };
         if let Some(scope) = &self.scope {
-            tokio::select! {biased; _=scope.cancelled()=>Err(SdkError::Closed), result=execute=>result}
+            tokio::select! {
+                biased;
+                _ = scope.cancelled() => Err(SdkError::Closed),
+                result = execute => result,
+            }
         } else {
             execute.await
         }
     }
-    pub async fn request_reload(&self, _reason: Option<String>) -> Result<(), SdkError> {
+
+    /// 本地只读查询不占用网络动作并发配额，也不受慢请求排队阻塞。
+    async fn call_local<T>(
+        &self,
+        action: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, SdkError> {
+        let execute = async {
+            self.check_open()?;
+            tokio::time::timeout(Duration::from_secs(5), action)
+                .await
+                .map_err(|_| SdkError::Closed)?
+                .map_err(SdkError::Rejected)
+        };
+        if let Some(scope) = &self.scope {
+            tokio::select! {
+                biased;
+                _ = scope.cancelled() => Err(SdkError::Closed),
+                result = execute => result,
+            }
+        } else {
+            execute.await
+        }
+    }
+
+    pub async fn request_reload(&self, reason: Option<String>) -> Result<(), SdkError> {
         self.check_open()?;
         let reload = self
             .scope
             .as_ref()
             .and_then(|s| s.reload.as_ref())
             .ok_or_else(|| SdkError::Rejected("该插件不允许自行重载".into()))?;
+        if let Some(reason) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.info(format!("请求热重载：{reason}"));
+        }
         if reload() {
             Ok(())
         } else {
             Err(SdkError::Rejected("未受理插件重载".into()))
         }
     }
+
     pub fn try_log(&self, level: LogLevel, message: impl Into<String>) -> bool {
         if self.is_revoked() {
             return false;
@@ -234,6 +289,10 @@ mod tests {
             self.0.notify_one();
             std::future::pending().await
         }
+        async fn send_room_sign_in(&self, _room_id: i64) -> Result<(), String> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
     }
 
     #[tokio::test]
@@ -257,5 +316,44 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unit_action_permits_isolate_slow_plugins_and_local_queries() {
+        struct Mixed {
+            status_ready: Notify,
+        }
+        #[crate::async_trait]
+        impl HostServices for Mixed {
+            async fn send_room_sign_in(&self, _room_id: i64) -> Result<(), String> {
+                self.status_ready.notify_one();
+                std::future::pending().await
+            }
+            async fn query_host_status(&self) -> Result<HostStatus, String> {
+                Ok(HostStatus::default())
+            }
+            async fn send_poke(&self, _room_id: i64, _user_id: i64) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let services = Arc::new(Mixed {
+            status_ready: Notify::new(),
+        });
+        let root = HostClient::new(services.clone());
+        let slow = root.scoped("slow".into(), None);
+        let fast = root.scoped("fast".into(), None);
+        let mut holders = Vec::new();
+        for _ in 0..UNIT_ACTION_PERMITS {
+            let c = slow.clone();
+            holders.push(tokio::spawn(async move { c.send_room_sign_in(-1).await }));
+            services.status_ready.notified().await;
+        }
+        // slow 占满自身 16 个配额后，既不影响自身本地只读查询，也不阻塞 fast 插件动作。
+        assert!(slow.query_host_status().await.is_ok());
+        assert!(fast.send_poke(-1, 1).await.is_ok());
+        slow.revoke();
+        for handle in holders {
+            let _ = handle.await;
+        }
     }
 }
