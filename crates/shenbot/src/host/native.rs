@@ -372,10 +372,10 @@ impl HostServices for IcaServices {
         // 插件日志可能在自定义 tracing subscriber 的回调中触发；直接投递宿主默认分发器
         // 避免额外后台任务与通道静默丢日志。
         match level {
-            LogLevel::Debug => tracing::debug!(plugin = id, ?message),
-            LogLevel::Info => tracing::info!(plugin = id, ?message),
-            LogLevel::Warn => tracing::warn!(plugin = id, ?message),
-            LogLevel::Error => tracing::error!(plugin = id, ?message),
+            LogLevel::Debug => tracing::debug!(plugin = id, %message),
+            LogLevel::Info => tracing::info!(plugin = id, %message),
+            LogLevel::Warn => tracing::warn!(plugin = id, %message),
+            LogLevel::Error => tracing::error!(plugin = id, %message),
         }
     }
 
