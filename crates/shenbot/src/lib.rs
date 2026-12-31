@@ -1,7 +1,5 @@
 //! Shenbot 宿主和聊天后端。
 
-use std::time::SystemTime;
-
 pub mod builtin;
 /// 加载 `config` 子模块。
 pub mod config;
@@ -32,17 +30,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const ICA_VERSION: &str = "2.0.6";
 pub const TAILCHAT_VERSION: &str = "2.0.0";
 
-/// 获取帮助信息。
-pub fn help_msg() -> String { builtin::help(&client_id()) }
-
 /// CLI 解析前记录进程启动时间，交给其创建的运行实例。
 pub fn init_start_up_time() { let _ = context::process_startup(); }
-
-/// 兼容读取 CLI 进程的启动时间；运行实例应读 BotContext。
-pub fn start_up_time() -> SystemTime { context::process_startup().time() }
-
-/// 兼容读取 CLI 进程的六位客户端 ID；运行实例应读 BotContext。
-pub fn client_id() -> String { context::process_startup().client_id().to_owned() }
 
 /// 兼容读取 CLI 版本信息。
 pub fn version_str() -> String { version_for(context::process_startup().client_id()) }

@@ -1,12 +1,10 @@
-
-
 # 填写 [ica] 但不填写此项则不启用 ica
 enable_ica = true # 是否启用 ica
-# 填写 [matrix] 但不填写此项则不启用 matrix
-enable_matrix = true # 是否启用 matrix
+# 填写 [tailchat] 但不填写此项则不启用 tailchat
+enable_tailchat = false # 是否启用 tailchat
 
 enable_py = true # 是否启用 Python 插件
-# 原生版由程序同目录的 shared.toml 注册动态库，参见 docs/external-plugins.md。
+# 原生版由程序同目录的 shared.toml 注册动态库，参见 docs/native-plugins.md。
 
 [py]
 
@@ -37,14 +35,17 @@ notice_start = true # 是否在启动 bot 后通知
 admin_list = [0] # 机器人的管理员
 # 过滤的人
 filter_list = [0]
-# allow_rooms = [-123456] # 可选：指定后只在列出的房间处理实时消息和发送宿主/外部插件消息
+# allow_rooms = [-123456] # 可选：指定后只在列出的房间处理实时消息和发送宿主/原生插件消息
 
-[matrix]
+[tailchat]
 
-home_server = "" # matrix 服务器地址
-bot_id = "" # 机器人的 id
-bot_password = "" # 机器人的密码
+host = "" # tailchat 服务器地址
+app_id = "" # 机器人 App ID
+app_secret = "" # 机器人 App Secret
 
-# 启动时通知的房间
-notice_room = [""] # 启动 bot 后通知的房间
-notice_start = true # 是否在启动 bot 后通知
+# 启动时通知的房间：[[group_id, converse_id]]
+notice_room = []
+notice_start = false
+
+admin_list = []
+filter_list = []

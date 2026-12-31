@@ -4,7 +4,7 @@ use crate::context::BotContext;
 use crate::data_struct::ica::group_members::GroupMember;
 use crate::data_struct::ica::messages::DeleteMessage;
 use crate::data_struct::ica::{RoomId, RoomIdTrait, UserId};
-use crate::error::{ClientResult, IcaError};
+use crate::error::IcaError;
 
 use ed25519_dalek::{Signature, Signer, SigningKey};
 
@@ -176,7 +176,7 @@ async fn inner_sign(
     payload: Payload,
     client: &Client,
     context: &BotContext,
-) -> ClientResult<(), IcaError> {
+) -> Result<(), IcaError> {
     let span = span!(Level::INFO, "signing icalingua");
     let _guard = span.enter();
 
@@ -240,7 +240,7 @@ pub async fn sign_callback(
     payload: Payload,
     client: Client,
     context: &BotContext,
-) -> ClientResult<(), IcaError> {
+) -> Result<(), IcaError> {
     inner_sign(payload, &client, context).await
 }
 

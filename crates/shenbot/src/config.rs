@@ -30,7 +30,7 @@ pub struct IcaConfig {
     /// 过滤列表
     #[serde(default = "default_empty_i64_vec")]
     pub filter_list: Vec<ica::UserId>,
-    /// 未配置则不限制；配置时只在列出的房间处理实时消息或发送宿主和外部插件消息。
+    /// 未配置则不限制；配置时只在列出的房间处理实时消息或发送宿主和原生插件消息。
     pub allow_rooms: Option<Vec<ica::RoomId>>,
 }
 

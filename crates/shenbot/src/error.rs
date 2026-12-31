@@ -4,8 +4,6 @@ use pyo3::PyErr;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
-pub type ClientResult<T, E> = Result<T, E>;
-
 #[derive(Debug)]
 pub enum IcaError {
     /// Socket IO 链接错误
@@ -34,23 +32,6 @@ pub enum TailchatError {
     ReqwestError(reqwest::Error),
     /// 登录失败
     LoginFailed(String),
-}
-
-#[derive(Debug)]
-pub enum PyPluginError {
-    /// 插件内未找到指定函数
-    /// 函数名, 模块名
-    FuncNotFound(String, String),
-    /// 插件内函数获取错误
-    /// pyerr, func_name, module_name
-    CouldNotGetFunc(pyo3::PyErr, String, String),
-    /// 插件内函数不可调用
-    FuncNotCallable(String, String),
-    /// 插件内函数调用错误
-    /// pyerr, func_name, module_name
-    FuncCallError(pyo3::PyErr, String, String),
-    /// 插件停不下来!
-    PluginNotStopped,
 }
 
 #[derive(Debug)]
@@ -83,38 +64,27 @@ pub enum PyPluginInitError {
     Lifecycle(String),
 }
 
-// #[derive(Debug)]
-// pub enum PyPluginManifestError {
-//     ///
-// }
-
 impl From<rust_socketio::Error> for IcaError {
-    /// 将来源值转换为当前类型。
     fn from(e: rust_socketio::Error) -> Self { IcaError::SocketIoError(e) }
 }
 
 impl From<rust_socketio::Error> for TailchatError {
-    /// 将来源值转换为当前类型。
     fn from(e: rust_socketio::Error) -> Self { TailchatError::SocketIoError(e) }
 }
 
 impl From<reqwest::Error> for TailchatError {
-    /// 将来源值转换为当前类型。
     fn from(e: reqwest::Error) -> Self { TailchatError::ReqwestError(e) }
 }
 
 impl From<pyo3::PyErr> for PyPluginInitError {
-    /// 将来源值转换为当前类型。
     fn from(value: PyErr) -> Self { PyPluginInitError::PyError(value) }
 }
 
 impl From<std::io::Error> for PyPluginInitError {
-    /// 将来源值转换为当前类型。
     fn from(value: std::io::Error) -> Self { PyPluginInitError::ReadPluginFaild(value) }
 }
 
 impl Display for IcaError {
-    /// 将当前值写入格式化输出。
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             IcaError::SocketIoError(e) => write!(f, "Socket IO 链接错误: {e}"),
@@ -139,7 +109,6 @@ impl Display for IcaError {
 }
 
 impl Display for TailchatError {
-    /// 将当前值写入格式化输出。
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             TailchatError::SocketIoError(e) => write!(f, "Socket IO 链接错误: {e}"),
@@ -149,31 +118,7 @@ impl Display for TailchatError {
     }
 }
 
-impl Display for PyPluginError {
-    /// 将当前值写入格式化输出。
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PyPluginError::FuncNotFound(name, module) => {
-                write!(f, "插件内未找到函数: {name} in {module}")
-            }
-            PyPluginError::CouldNotGetFunc(py_err, name, module) => {
-                write!(f, "插件内函数获取错误: {py_err:#?}|{name} in {module}")
-            }
-            PyPluginError::FuncNotCallable(name, module) => {
-                write!(f, "插件内函数不可调用: {name} in {module}")
-            }
-            PyPluginError::FuncCallError(py_err, name, module) => {
-                write!(f, "插件内函数调用错误: {py_err:#?}|{name} in {module}")
-            }
-            PyPluginError::PluginNotStopped => {
-                write!(f, "插件未停止")
-            }
-        }
-    }
-}
-
 impl Error for IcaError {
-    /// 返回插件源码。
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             IcaError::SocketIoError(e) => Some(e),
@@ -189,7 +134,6 @@ impl Error for IcaError {
 }
 
 impl Error for TailchatError {
-    /// 返回插件源码。
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             TailchatError::SocketIoError(e) => Some(e),
@@ -199,49 +143,27 @@ impl Error for TailchatError {
     }
 }
 
-impl Error for PyPluginError {
-    /// 返回插件源码。
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            PyPluginError::FuncNotFound(_, _) => None,
-            PyPluginError::CouldNotGetFunc(e, _, _) => Some(e),
-            PyPluginError::FuncNotCallable(_, _) => None,
-            PyPluginError::FuncCallError(e, _, _) => Some(e),
-            PyPluginError::PluginNotStopped => None,
-        }
-    }
-}
-
 impl Error for PyPluginInitError {
-    /// 返回插件源码。
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            PyPluginInitError::NoOnloadFunc => None,
-            PyPluginInitError::NoManifest => None,
-            PyPluginInitError::ManifestTypeMismatch(_) => None,
-            PyPluginInitError::PluginNotFound => None,
-            PyPluginInitError::ReadPluginFaild(e) => Some(e),
-            PyPluginInitError::PluginCfgIsDir(_) => None,
-            PyPluginInitError::ReadPluginCfgFaild(e) => Some(e),
+            PyPluginInitError::NoOnloadFunc
+            | PyPluginInitError::NoManifest
+            | PyPluginInitError::ManifestTypeMismatch(_)
+            | PyPluginInitError::PluginNotFound
+            | PyPluginInitError::PluginCfgIsDir(_)
+            | PyPluginInitError::Lifecycle(_) => None,
+            PyPluginInitError::ReadPluginFaild(e)
+            | PyPluginInitError::ReadPluginCfgFaild(e)
+            | PyPluginInitError::WritePluginDefaultCfgFaild(e) => Some(e),
             PyPluginInitError::PluginConfigParseError(e) => Some(e),
-            PyPluginInitError::WritePluginDefaultCfgFaild(e) => Some(e),
-            PyPluginInitError::PyError(e) => Some(e),
-            PyPluginInitError::OnloadFailed(e) => Some(e),
-            PyPluginInitError::OnUnloadFailed(e) => Some(e),
-            PyPluginInitError::Lifecycle(_) => None,
+            PyPluginInitError::PyError(e)
+            | PyPluginInitError::OnloadFailed(e)
+            | PyPluginInitError::OnUnloadFailed(e) => Some(e),
         }
-    }
-}
-
-impl From<PyPluginError> for PyErr {
-    /// 将来源值转换为当前类型。
-    fn from(value: PyPluginError) -> Self {
-        pyo3::exceptions::PySystemError::new_err(value.to_string())
     }
 }
 
 impl From<PyPluginInitError> for PyErr {
-    /// 将来源值转换为当前类型。
     fn from(value: PyPluginInitError) -> Self {
         pyo3::exceptions::PySystemError::new_err(value.to_string())
     }

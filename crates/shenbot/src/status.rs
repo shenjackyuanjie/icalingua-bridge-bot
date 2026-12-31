@@ -139,17 +139,4 @@ pub mod tailchat {
         /// avatar
         pub avatar: String,
     }
-
-    impl MainStatus {
-        /// 更新 `user_id` 状态。
-        pub fn update_user_id(&mut self, user_id: UserId) { self.user_id = user_id; }
-        /// 更新 `nick_name` 状态。
-        pub fn update_nick_name(&mut self, nick_name: String) { self.nick_name = nick_name; }
-        /// 更新 `email` 状态。
-        pub fn update_email(&mut self, email: String) { self.email = email; }
-        /// 更新 `jwt_token` 状态。
-        pub fn update_jwt_token(&mut self, jwt_token: String) { self.jwt_token = jwt_token; }
-        /// 更新 `avatar` 状态。
-        pub fn update_avatar(&mut self, avatar: String) { self.avatar = avatar; }
-    }
 }

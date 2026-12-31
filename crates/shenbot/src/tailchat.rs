@@ -18,7 +18,7 @@ use tracing::{Level, event, span};
 
 use crate::config::TailchatConfig;
 use crate::data_struct::tailchat::status::{BotStatus, LoginData};
-use crate::error::{ClientResult, TailchatError};
+use crate::error::TailchatError;
 use crate::host::BotHost;
 use crate::{StopGetter, async_any_callback_with_state, async_callback_with_state};
 
@@ -27,7 +27,7 @@ pub async fn start_tailchat(
     config: TailchatConfig,
     stop_reciver: StopGetter,
     host: Arc<BotHost>,
-) -> ClientResult<(), TailchatError> {
+) -> Result<(), TailchatError> {
     let span = span!(Level::INFO, "Tailchat Client");
     let _enter = span.enter();
 
