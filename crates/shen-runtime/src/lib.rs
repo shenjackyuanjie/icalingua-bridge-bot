@@ -248,6 +248,21 @@ impl Manager {
                 tracing::warn!("插件启动任务提前结束");
             }
         }
+        let summaries = self.summaries();
+        let enabled_count = summaries.iter().filter(|summary| summary.enabled).count();
+        tracing::info!(
+            total = summaries.len(),
+            enabled = enabled_count,
+            "原生插件初始化完成"
+        );
+        for summary in &summaries {
+            tracing::info!(
+                plugin_id = %summary.id,
+                enabled = summary.enabled,
+                state = summary.state.label(),
+                "原生插件状态"
+            );
+        }
     }
 
     pub fn stop_accepting(&self) {
