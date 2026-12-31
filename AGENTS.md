@@ -12,4 +12,4 @@
 ## 验证与文档
 
 - Rust 改动运行 `cargo +nightly fmt --all --check`、`cargo test --workspace` 和 `cargo clippy --workspace --all-targets`。
-- 用户可见的 API 或兼容行为变更同步记录到 `news/0-9.md`；Python 插件 API 变更同步检查独立 `ica-plugin` 仓库的类型声明，不混合两仓库提交。
+- 用户可见的 API 或兼容行为变更同步记录到 `news/0-10.md`；Python 插件 API 变更同步检查独立 `ica-plugin` 仓库的类型声明，不混合两仓库提交。
