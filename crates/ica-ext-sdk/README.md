@@ -53,7 +53,7 @@ fn sample(host: &HostClient) -> Option<u64> {
 
 SDK 不再调用 Cargo、Git 或选择部署目录。插件市场的 `ext-common` 提供命令鉴权、锁管理、工作区定位与回复，构建发布调用受信目录的 `shenctl[.exe] build <固定单元> --output-dir <目录>`，不查询 PATH。缺少工具或未开启原生插件自重载时拒绝更新。
 
-在可信 `native-plugins` 工作区（或其发布目录/仓库根目录）启动，并在相应清单项显式设置 `allow_self_reload = true`。
+推荐在可信 `ica-bot` 根目录启动，旁边保留 `ica-plugin/native-plugins` 工作区（仍支持从原插件仓及发布目录定位），并在相应清单项显式设置 `allow_self_reload = true`。
 
 ```rust,ignore
 const UPGRADE: ext_common::Upgrade = ext_common::upgrade!("/demo", "demo");
@@ -62,7 +62,7 @@ if UPGRADE.handle(&host, &msg).await {
 }
 ```
 
-- `/demo upgrade`：`shenctl build <id>`，校验公共产物并发布单库，成功才请求宿主重载自己。`/demo upgrade git` 先检查已跟踪文件没有未提交修改，再通过当前分支的已配置上游 `git pull --ff-only --no-rebase`。不自动回退已拉取的源码。
+- `/demo upgrade`：`shenctl build <id>`，校验公共产物并发布单库，成功才请求宿主重载自己。`/demo upgrade git` 先检查插件仓已跟踪文件没有未提交修改，再通过插件仓当前分支的已配置上游 `git pull --ff-only --no-rebase`。不自动回退已拉取的源码。
 - 仅信任 `NewMessage.is_admin`（宿主管理员），忽略自发消息和引用。参数、目标和路径来自插件，不接受聊天传入的 URL、分支或命令。需要登记发送队列的插件可使用 `handle_with` 自定义回执发送。
 - 使用工作区 `target` 下的文件锁防止并发升级。Git 拉取限时 120 秒，构建限时 15 分钟。构建输出不进入聊天，失败时在工作区手动重现。受理不代表新版本已启动。
 - 该功能会以 Bot 用户身份编译并运行本地或上游代码。仅对可信仓库和管理员开放，Git 凭据须可非交互使用；如无需自升级，不要在插件中接入此工具。

@@ -1,0 +1,18 @@
+[package]
+name = "shenctl"
+version = "0.10.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+fs2 = "0.4.3"
+serde_json.workspace = true
+hex = "0.4.3"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"

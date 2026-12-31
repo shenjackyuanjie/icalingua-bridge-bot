@@ -4,7 +4,7 @@
 
 ## 0.10 开发分支
 
-Bot、`ica-ext-sdk` 和 `shen-runtime` 在同一工作区。共享原生插件需要并排检出 `ica-plugin` 对应分支并整组构建；不要混装 0.9 动态库。见 [版本说明](news/0-10.md) 和 [插件接口](crates/ica-ext-sdk/README.md)。
+Bot、`shenctl`、`ica-ext-sdk` 和 `shen-runtime` 在同一工作区。共享原生插件需要并排检出 `ica-plugin` 对应分支并整组构建；不要混装 0.9 动态库。见 [版本说明](news/0-10.md) 和 [插件接口](crates/ica-ext-sdk/README.md)。
 
 ## 相关链接
 
@@ -49,7 +49,7 @@ docker-compose up -d
 Copy-Item config-temp.toml config.toml
 ```
 
-- 编译
+- 仅编译内置与 Python 版（无需插件仓）
 
 ```powershell
 cargo build --release
@@ -65,7 +65,15 @@ cargo run --release -- -c config.toml
 
 ## 0.10 内置与原生插件
 
-内置服务、管理命令和原生库运行在同一个 Bot 进程。两种构建入口、升级及权限见[插件指南](docs/native-plugins.md)。
+在 `ica-bot` 根目录构建完整原生版，业务插件从相邻的 `../ica-plugin/native-plugins` 编译：
+
+```powershell
+cargo run --locked -p shenctl -- build
+# 核对 target/dist/shared.toml 后启动
+./target/dist/shenbot.exe -c config.toml
+```
+
+Linux 启动时省略 `.exe`。只启动一个 Bot。单库更新、配置路径与隔离验收见[插件指南](docs/native-plugins.md)。
 
 ## oicq Bridge 插件 API
 

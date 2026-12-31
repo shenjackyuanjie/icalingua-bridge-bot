@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/shenbot", "crates/ica-ext-sdk", "crates/shen-runtime"]
+members = ["crates/shenbot", "crates/ica-ext-sdk", "crates/shen-runtime", "crates/shenctl"]
 default-members = ["crates/shenbot"]
 resolver = "2"
 

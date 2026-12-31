@@ -5,7 +5,19 @@ Bot 只启动一个进程。原生处理器通过 `HostClient` 调用 Bot，和�
 ## 启动
 
 - 仅使用内置和 Python：在本仓库运行 `cargo run --locked -p shenbot -- -c <配置路径>`，不扫描原生清单。
-- 使用原生库：两个仓库并排检出相同的 0.10 分支。在 `ica-plugin/native-plugins` 执行 `cargo run --locked -p shenctl -- build`，在新的发布目录编辑 `shared.toml`，然后运行 `target/dist/shenbot -c <配置绝对路径>`。Windows 使用 `.exe`。**只运行这个 Bot**。首次使用建议运行 `python -B tests/single_bot.py target/dist` 做隔离验收。
+- 使用原生插件：并排检出同版的 `ica-bot` 和 `ica-plugin`。以下命令全部在 **`ica-bot` 根目录**执行：
+
+```powershell
+cargo run --locked -p shenctl -- build
+python -B ../ica-plugin/native-plugins/tests/single_bot.py target/dist
+# 核对 target/dist/shared.toml 和 Bot 配置后再上线
+./target/dist/shenbot.exe -c <Bot配置绝对路径>
+```
+
+Linux 启动时省略 `.exe`。`shenctl` 只负责构建发布，不是常驻服务。仍可在没有插件仓时编译普通版 Bot 和工具本身。
+
+- 默认发布到 `ica-bot/target/dist`。可追加 `--output-dir <目录>`，相对路径按调用目录解析。需要 DS Monitor 时追加 `--monitor-source <web_craw源码目录>` 或设置 `DS_MONITOR_SOURCE`。离线构建示例：`cargo run --locked --offline -p shenctl -- build --offline`。
+- 业务库与清单模板仍在 `ica-plugin`。新清单按 Bot 根目录启动填写，指向 `../ica-plugin/config` 和 `../ica-plugin/plugins`。已有清单不会被覆盖；旧部署切换启动目录时，要核对清单参数和 Python 插件配置中的相对路径。
 - 清单默认与程序同目录，`--plugins PATH` 可指定同目录的另一份清单；库名只能是同目录文件名。业务参数、Python 插件路径等相对路径均基于启动目录。更改清单后需重启。
 - 删除主配置中的 `enable_ext`、`[ext]` 和旧插件目录内的 `*.plugins.toml`。旧开关为真时启动会提示迁移。不要把旧程序、库、摘要复制到新目录，迁移前先停止旧 Bot。
 
@@ -35,4 +47,4 @@ Bot 只启动一个进程。原生处理器通过 `HostClient` 调用 Bot，和�
 
 [SDK](../crates/ica-ext-sdk/README.md) 定义命令、事件和服务。`BotHost::with_units` 接收可信工厂。`shen-runtime` 负责每代事件、服务发布、排空和失败恢复。SDK 的状态和缓存查询与内置服务读同一份快照，缓存读取仍校验房间。已加载消息最多保留 64 个房间、每房间 200 条，总负载预算 16 MiB。
 
-在插件工作区用 `target/dist/shenctl build query` 更新产物，成功后由管理员发送 `/bot-reload-<client-id> query`。公共引擎、Bot 或工具链变动需整组发布并重启。原生库有宿主进程权限；逻辑退场不卸载库，崩溃可能结束整个 Bot。仅加载可信构建。监测、计算和构建仍可能按业务需要运行外部工具。
+在 `ica-bot` 根目录用 `target/dist/shenctl build query` 更新产物，成功后由管理员发送 `/bot-reload-<client-id> query`。公共引擎、Bot 或工具链变动需整组发布并重启。原生库有宿主进程权限；逻辑退场不卸载库，崩溃可能结束整个 Bot。仅加载可信构建。监测、计算和构建仍可能按业务需要运行外部工具。
