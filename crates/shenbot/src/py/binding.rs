@@ -5,7 +5,7 @@ use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyModule};
 use std::sync::{Arc, Weak};
 
 #[derive(Clone)]
-#[pyclass(frozen, skip_from_py_object)]
+#[pyclass(frozen)]
 pub struct RuntimeBinding {
     pub context: Arc<BotContext>,
     host: Weak<PluginHost>,
