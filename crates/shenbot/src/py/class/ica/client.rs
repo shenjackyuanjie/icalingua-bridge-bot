@@ -180,7 +180,8 @@ pub struct IcaClientPy {
 #[pymethods]
 #[allow(clippy::too_many_arguments)]
 impl IcaClientPy {
-    /// 复用现有连接发送事件；返回 true 仅表示 Socket.IO 受理，不表示 QQ 执行成功。
+    /// 发送 Bridge 事件；含内联媒体的 `sendMessage` 走 HTTP。
+    /// 返回 true 仅表示 Socket.IO 已发出或 Bridge 已通过 HTTP 受理，不表示 QQ 执行成功。
     #[pyo3(signature = (event, args = None))]
     pub fn emit_event(
         &self,
@@ -188,7 +189,22 @@ impl IcaClientPy {
         event: String,
         args: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
-        let args = json_args(args)?;
+        let mut args = json_args(args)?;
+        if event == "sendMessage" {
+            if args.len() != 1 || !args[0].is_object() {
+                return Err(PyValueError::new_err("sendMessage 需要一个消息对象"));
+            }
+            let mut value = args.pop().unwrap();
+            // 协议允许用 room.roomId 补充缺失的 roomId。统一发送前须校验实际目标。
+            if (value["roomId"].is_null() || value["roomId"].as_i64() == Some(0))
+                && let Some(room) = value["room"]["roomId"].as_i64()
+            {
+                value["roomId"] = room.into();
+            }
+            return self
+                .run(py, self.services().message.send_value(self.generation, value))
+                .map(|_| true);
+        }
         self.binding.with_host(py, |host| {
             self.check_session(None).map_err(PyRuntimeError::new_err)?;
             host.context

@@ -2,7 +2,7 @@
 
 use crate::context::BotContext;
 use crate::data_struct::ica::group_members::GroupMember;
-use crate::data_struct::ica::messages::DeleteMessage;
+use crate::data_struct::ica::messages::{DeleteMessage, image_echo_url};
 use crate::data_struct::ica::{RoomId, RoomIdTrait, UserId};
 use crate::error::IcaError;
 
@@ -28,6 +28,9 @@ pub use protocol::{get_nt_pic_url_by_file_id, handle_request, report_read};
 /// bridge 允许的最长群禁言时长，单位为秒。
 pub const GROUP_BAN_MAX_DURATION: u64 = 30 * 24 * 60 * 60;
 const GROUP_MEMBERS_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+// expressProvider 的 100mb 限制针对整个 HTTP JSON，而不是解码前的图片。
+const MAX_HTTP_SEND_BODY_BYTES: usize = 100 * 1024 * 1024;
+const HTTP_SEND_BODY_TOO_LARGE: &str = "消息编码后超过 Bridge 的 HTTP JSON 100 MiB 上限";
 
 /// 展开 rust-socketio 在 ACK payload 外层包装的参数数组。
 fn ack_payload_values(payload: Payload) -> Vec<JsonValue> {
@@ -56,16 +59,78 @@ fn ica_http_api_url(context: &BotContext) -> String {
     }
 }
 
-/// 判断待发送 JSON 消息是否包含需要通过 HTTP 上传的 Base64 媒体。
-fn json_has_base64_media(value: &JsonValue) -> bool {
-    value.get("media").and_then(JsonValue::as_array).is_some_and(|media| {
-        media.iter().any(|attachment| {
-            attachment
-                .get("b64")
+fn image_data_payload(uri: &str) -> Option<&str> {
+    let (mime, payload) = uri.strip_prefix("data:")?.split_once(";base64,")?;
+    mime.starts_with("image/").then_some(payload)
+}
+
+/// 兼容直接构造的媒体，包括只在 `url` 中携带图片 data URI 的旧调用。
+fn prepare_http_body(value: &mut JsonValue, limit: usize) -> Result<Option<Vec<u8>>, String> {
+    use base64::{Engine as _, engine::general_purpose};
+
+    let Some(media) = value.get_mut("media").and_then(JsonValue::as_array_mut) else {
+        return Ok(None);
+    };
+    let mut uses_http = false;
+    let mut remaining = limit;
+    for attachment in media.iter_mut().filter_map(JsonValue::as_object_mut) {
+        let media_type = attachment
+            .get("type")
+            .and_then(JsonValue::as_str)
+            .filter(|mime| !mime.is_empty());
+        let may_be_image = media_type.is_none_or(|mime| mime.starts_with("image/"));
+        let has_b64 = attachment
+            .get("b64")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|b64| !b64.is_empty());
+        if !has_b64
+            && may_be_image
+            && attachment
+                .get("url")
                 .and_then(JsonValue::as_str)
-                .is_some_and(|value| !value.is_empty())
-        })
-    })
+                .and_then(image_data_payload)
+                .is_some()
+        {
+            let uri = attachment.remove("url").unwrap();
+            attachment.insert("b64".into(), uri);
+        }
+        let Some(b64) =
+            attachment.get("b64").and_then(JsonValue::as_str).filter(|b64| !b64.is_empty())
+        else {
+            continue;
+        };
+        uses_http = true;
+        // 光是上传字段已超上限时，无需先解码或复制整批内容。
+        remaining = remaining.checked_sub(b64.len()).ok_or(HTTP_SEND_BODY_TOO_LARGE)?;
+        let has_echo_url = attachment.get("url").and_then(JsonValue::as_str).is_some_and(|url| {
+            let url = url.trim();
+            !url.is_empty() && !url.starts_with("data:") && !url.starts_with("base64://")
+        });
+        if !may_be_image || has_echo_url {
+            continue;
+        }
+        // oicq 将没有类型的裸 Base64 当图片；带 data URI 的语音则保留原样。
+        let payload =
+            image_data_payload(b64).or_else(|| (!b64.starts_with("data:")).then_some(b64));
+        if let Some(payload) = payload {
+            let bytes = general_purpose::STANDARD_PAD_INDIFFERENT
+                .decode(payload)
+                .or_else(|_| general_purpose::URL_SAFE_PAD_INDIFFERENT.decode(payload))
+                .map_err(|_| "图片 Base64 无效，未提交消息")?;
+            if bytes.is_empty() {
+                return Err("图片 Base64 为空，未提交消息".into());
+            }
+            attachment.insert("url".into(), image_echo_url(&bytes).into());
+        }
+    }
+    if !uses_http {
+        return Ok(None);
+    }
+    let body = serde_json::to_vec(value).map_err(|_| "消息编码失败")?;
+    if body.len() > limit {
+        return Err(HTTP_SEND_BODY_TOO_LARGE.into());
+    }
+    Ok(Some(body))
 }
 
 /// 通过 `requestToken` ACK 申请一次性 HTTP 消息发送令牌。
@@ -122,7 +187,7 @@ async fn request_send_token_once(client: &Client) -> Result<String, String> {
 async fn http_send_message(
     api_base_url: &str,
     token: &str,
-    value: &JsonValue,
+    body: Vec<u8>,
     context: &BotContext,
 ) -> Result<(), String> {
     let api_base_url = api_base_url.trim_end_matches('/');
@@ -131,7 +196,8 @@ async fn http_send_message(
 
     let response = client
         .post(&url)
-        .json(value)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
         .timeout(Duration::from_secs(30))
         .send()
         .await
@@ -148,14 +214,16 @@ async fn http_send_message(
 /// 文字和原始节点只 emit 一次；媒体取得令牌后再次确认连接，绝不重试 POST。
 pub(crate) async fn send_value(
     client: &Client,
-    value: JsonValue,
+    mut value: JsonValue,
     context: &BotContext,
     generation: u64,
 ) -> Result<(), String> {
-    if json_has_base64_media(&value) {
+    if let Some(body) = prepare_http_body(&mut value, MAX_HTTP_SEND_BODY_BYTES)? {
+        // 丢弃原始 Value；HTTP 只发送已检查的序列化结果，不再复制附件。
+        drop(value);
         let token = request_send_token(client).await?;
         context.builtin.permission.current_client(Some(generation))?;
-        http_send_message(&ica_http_api_url(context), &token, &value, context).await
+        http_send_message(&ica_http_api_url(context), &token, body, context).await
     } else {
         client
             .emit("sendMessage", value)
@@ -433,6 +501,46 @@ mod group_member_tests {
     }
 
     #[test]
+    fn inline_image_batch_preserves_upload_and_uses_the_final_json_budget() {
+        let explicit_url = "https://example.invalid/original?token=fixture";
+        let png = "data:image/png;base64,YWJj";
+        let wav = "data:audio/wav;base64,ZGVm";
+        let mut media = vec![json!({"b64": png}); 10];
+        media[1] = json!({"b64": "YWJj", "url": explicit_url});
+        media[2] = json!({"type": "image/png", "url": png});
+        media[3] = json!({"b64": "YWJj"});
+        let audio = [json!({"b64": wav}), json!({"type": "audio/wav", "b64": "ZGVm"})];
+        media.extend_from_slice(&audio);
+        let value = json!({"roomId":42, "content":r#"测试"引号""#, "media":media});
+        let mut prepared = value.clone();
+        let body = super::prepare_http_body(&mut prepared, 4096).unwrap().unwrap();
+        let decoded: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(decoded["media"].as_array().unwrap().len(), 12);
+        assert_eq!(decoded["media"][0]["b64"], png);
+        assert_eq!(
+            decoded["media"][0]["url"],
+            "https://gchat.qpic.cn/gchatpic_new/0/0-0-900150983CD24FB0D6963F7D28E17F72/0"
+        );
+        assert_eq!(decoded["media"][1]["url"], explicit_url);
+        assert_eq!(
+            decoded["media"][2],
+            json!({
+                "type": "image/png", "b64": png, "url": decoded["media"][0]["url"]
+            })
+        );
+        assert_eq!(decoded["media"][3], json!({"b64": "YWJj", "url": decoded["media"][0]["url"]}));
+        assert_eq!(&decoded["media"].as_array().unwrap()[10..], &audio);
+        assert_eq!(
+            super::prepare_http_body(&mut value.clone(), body.len()).unwrap(),
+            Some(body.clone())
+        );
+        assert_eq!(
+            super::prepare_http_body(&mut value.clone(), body.len() - 1).unwrap_err(),
+            super::HTTP_SEND_BODY_TOO_LARGE
+        );
+    }
+
+    #[test]
     fn auth_challenge_accepts_legacy_versionless_payload_and_rejects_invalid_data() {
         let (salt, version) = super::parse_auth_challenge(&[json!("aabb")]).unwrap();
         assert_eq!(salt, [0xaa, 0xbb]);
@@ -486,7 +594,7 @@ mod group_member_tests {
 
     fn read_request(
         reader: &mut std::io::BufReader<std::net::TcpStream>,
-    ) -> std::io::Result<String> {
+    ) -> std::io::Result<(String, Vec<u8>)> {
         use std::io::{BufRead, Read};
         let mut request = String::new();
         let mut content_length = 0usize;
@@ -508,7 +616,7 @@ mod group_member_tests {
         }
         let mut body = vec![0; content_length];
         reader.read_exact(&mut body)?;
-        Ok(request)
+        Ok((request, body))
     }
 
     fn respond(stream: &mut std::net::TcpStream, status: &str, extra: &str, close: bool) {
@@ -537,17 +645,23 @@ mod group_member_tests {
         let address = listener.local_addr().unwrap();
         let accepted = Arc::new(AtomicUsize::new(0));
         let accepted_worker = accepted.clone();
+        let mut image = json!({"roomId": 42, "media": [{"b64": "data:image/png;base64,YWJj"}]});
+        let body = super::prepare_http_body(&mut image, 4096).unwrap().unwrap();
+        let expected_body = body.clone();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             accepted_worker.fetch_add(1, Ordering::SeqCst);
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
-            assert!(
-                read_request(&mut reader).unwrap().starts_with("POST /api/fixture/sendMessage ")
-            );
+            let (request, body) = read_request(&mut reader).unwrap();
+            assert!(request.starts_with("POST /api/fixture/sendMessage "));
+            assert_eq!(body, expected_body);
             respond(&mut stream, "202 Accepted", "", false);
             assert!(
-                read_request(&mut reader).unwrap().starts_with("POST /api/fixture/sendMessage ")
+                read_request(&mut reader)
+                    .unwrap()
+                    .0
+                    .starts_with("POST /api/fixture/sendMessage ")
             );
             respond(&mut stream, "202 Accepted", "", true);
         });
@@ -565,10 +679,8 @@ mod group_member_tests {
         )
         .unwrap();
         let base = format!("http://{address}");
-        super::http_send_message(&base, "fixture", &json!({"content":"one"}), &context)
-            .await
-            .unwrap();
-        super::http_send_message(&base, "fixture", &json!({"content":"two"}), &context)
+        super::http_send_message(&base, "fixture", body, &context).await.unwrap();
+        super::http_send_message(&base, "fixture", br#"{"content":"two"}"#.to_vec(), &context)
             .await
             .unwrap();
         server.join().unwrap();
@@ -636,7 +748,7 @@ mod group_member_tests {
         let error = super::http_send_message(
             &format!("http://{address}"),
             token,
-            &json!({"content":"one"}),
+            br#"{"content":"one"}"#.to_vec(),
             &context,
         )
         .await

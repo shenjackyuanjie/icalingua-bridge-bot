@@ -314,13 +314,22 @@ fn regular_send_keeps_reply_media_and_at_contract_after_message_model_changes() 
     let source = Message::new_from_json(&source).unwrap();
     let mut outgoing = SendMessage::new("回复并附图".into(), -10003, Some(source.as_reply()));
     outgoing.set_img(b"synthetic-image", "image/png", true);
+    outgoing.add_img(b"second-image", "image/jpeg");
     outgoing.at = json!([{ "id": 10002, "text": "@测试发送者" }]);
     let wire = outgoing.as_value();
     assert_eq!(wire["replyMessage"]["senderId"], 10002);
     assert_eq!(wire["replyMessage"]["files"].as_array().unwrap().len(), 1);
     assert_eq!(wire["at"][0]["id"], 10002);
-    assert_eq!(wire["media"][0]["type"], "image/png");
-    assert!(wire["media"][0]["b64"].as_str().unwrap().starts_with("data:image/png;base64,"));
+    assert_eq!(wire["sticker"], true);
+    assert_eq!(
+        wire["media"],
+        json!([
+            {"type":"image/png", "b64":"data:image/png;base64,c3ludGhldGljLWltYWdl",
+             "url":"https://gchat.qpic.cn/gchatpic_new/0/0-0-64FF99A7B8003286A2E69B1516CFE42D/0"},
+            {"type":"image/jpeg", "b64":"data:image/jpeg;base64,c2Vjb25kLWltYWdl",
+             "url":"https://gchat.qpic.cn/gchatpic_new/0/0-0-F629733673A3903E19D7FD21BF97705F/0"}
+        ])
+    );
     assert!(wire.get("messageType").is_none());
     assert!(outgoing.has_base64_media());
 }

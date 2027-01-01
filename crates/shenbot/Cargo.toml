@@ -18,6 +18,7 @@ ica = [
     "dep:hex",
     "dep:rust_socketio",
     "dep:base64",
+    "dep:md-5",
     "dep:reqwest",
     "dep:sha2",
 ]

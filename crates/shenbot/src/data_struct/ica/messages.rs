@@ -568,6 +568,14 @@ pub struct ImageAttachment {
     pub order: Option<usize>,
 }
 
+/// 旧 oicq Bridge 用 `img.url || img.b64` 回显；URL 不会替代 Base64 上传。
+pub(crate) fn image_echo_url(bytes: &[u8]) -> String {
+    use md5::{Digest, Md5};
+
+    let hash = hex::encode_upper(Md5::digest(bytes));
+    format!("https://gchat.qpic.cn/gchatpic_new/0/0-0-{hash}/0")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendMessage {
     /// 就是消息内容
@@ -618,16 +626,16 @@ impl SendMessage {
     /// file_type: 图片类型(MIME) (image/png; image/jpeg)
     pub fn set_img(&mut self, file: &[u8], file_type: &str, as_sticker: bool) {
         self.sticker = as_sticker;
-        use base64::{Engine as _, engine::general_purpose};
-        let base64_data = general_purpose::STANDARD.encode(file);
         self.media.clear();
-        self.add_img_data(format!("data:{file_type};base64,{base64_data}"), file_type);
+        self.add_img(file, file_type);
     }
 
     pub fn add_img(&mut self, file: &[u8], file_type: &str) {
-        use base64::{Engine as _, engine::general_purpose};
-        let base64_data = general_purpose::STANDARD.encode(file);
-        self.add_img_data(format!("data:{file_type};base64,{base64_data}"), file_type);
+        self.add_media_data(
+            file,
+            file_type,
+            file_type.starts_with("image/").then(|| image_echo_url(file)),
+        );
     }
 
     /// 设置语音媒体，编码/转码由 oicq Bridge 及其 FFmpeg 环境处理。
@@ -636,11 +644,9 @@ impl SendMessage {
         if file.is_empty() || !valid_audio_type(file_type) {
             return Err("语音不能为空，MIME 必须为 audio/*".into());
         }
-        use base64::{Engine as _, engine::general_purpose};
-        let base64_data = general_purpose::STANDARD.encode(file);
         self.media.clear();
         self.sticker = false;
-        self.add_img_data(format!("data:{file_type};base64,{base64_data}"), file_type);
+        self.add_media_data(file, file_type, None);
         Ok(())
     }
 
@@ -660,10 +666,14 @@ impl SendMessage {
         Ok(())
     }
 
-    fn add_img_data(&mut self, b64: String, file_type: &str) {
+    fn add_media_data(&mut self, file: &[u8], file_type: &str, url: Option<String>) {
+        use base64::{Engine as _, engine::general_purpose};
+
+        let mut b64 = format!("data:{file_type};base64,");
+        general_purpose::STANDARD.encode_string(file, &mut b64);
         self.media.push(ImageAttachment {
             b64: Some(b64),
-            url: None,
+            url,
             file_type: Some(file_type.to_string()),
             fid: None,
             order: None,
